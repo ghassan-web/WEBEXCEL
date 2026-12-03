@@ -423,6 +423,59 @@ def _select_header_row(raw: pd.DataFrame, max_scan: int = 40) -> int:
     return int(best_row)
 
 
+def _hierarchical_header_rows(raw: pd.DataFrame) -> tuple[int, int]:
+    header_start = _select_header_row(raw)
+    header_end = header_start
+
+    def labels(row_index: int) -> list[str]:
+        values = [
+            str(value).strip()
+            for value in raw.iloc[row_index].tolist()
+            if not pd.isna(value) and str(value).strip()
+        ]
+        if any(re.search(r"\d", value) for value in values):
+            return []
+        placeholders = {"-", "–", "—", "―", "nil", "n/a", "na", "none"}
+        return [
+            value for value in values
+            if value.casefold() not in placeholders
+        ]
+
+    max_header_end = min(len(raw), header_start + 6)
+    for row_index in range(header_start + 1, max_header_end):
+        current_labels = labels(row_index)
+        if not current_labels:
+            break
+        if len(set(value.casefold() for value in current_labels)) > 1:
+            header_end = row_index
+            continue
+        if row_index + 1 < max_header_end:
+            next_labels = labels(row_index + 1)
+            if len(set(value.casefold() for value in next_labels)) > 1:
+                header_end = row_index
+                continue
+        break
+
+    return header_start, header_end
+
+
+def _combined_header_values(
+    raw: pd.DataFrame,
+    header_start: int,
+    header_end: int,
+) -> list[object]:
+    combined = [None] * raw.shape[1]
+    for row in raw.iloc[header_start : header_end + 1].itertuples(
+        index=False,
+        name=None,
+    ):
+        for column_index, value in enumerate(row):
+            if pd.isna(value) or not str(value).strip():
+                continue
+            combined[column_index] = value
+    return combined
+
+
 def _find_header_row(file_bytes: bytes, sheet_name: str, max_scan: int = 40) -> int:
     """
     Scan the first `max_scan` rows to find the best header row.
@@ -549,6 +602,7 @@ def _read_excel_with_header_row(
     file_bytes: bytes,
     sheet_name: Optional[str] = None,
     excel_file: Optional[pd.ExcelFile] = None,
+    support_hierarchical_headers: bool = False,
 ) -> Tuple[pd.DataFrame, str, int]:
     """
     Read an Excel file into a DataFrame.
@@ -569,9 +623,18 @@ def _read_excel_with_header_row(
         raw = pd.read_excel(workbook, sheet_name=target, header=None, dtype=str)
         if raw.empty:
             return pd.DataFrame(), target, 0
-        header_row = _select_header_row(raw)
+        if support_hierarchical_headers:
+            header_start, header_row = _hierarchical_header_rows(raw)
+            header_values = _combined_header_values(
+                raw,
+                header_start,
+                header_row,
+            )
+        else:
+            header_row = _select_header_row(raw)
+            header_values = raw.iloc[header_row].tolist()
         df = raw.iloc[header_row + 1 :].copy()
-        df.columns = _excel_header_names(raw.iloc[header_row].tolist())
+        df.columns = _excel_header_names(header_values)
         df.index = df.index - header_row - 1
         df.dropna(how="all", inplace=True)
         df.fillna("", inplace=True)
@@ -1076,9 +1139,14 @@ def _ingest_excel_raw_openpyxl(workbook, sheet_name: Optional[str]) -> dict:
             "sheet_metadata": {},
         }
     preview_rows = [row[:preview_width] for row in preview_rows]
-    header_row = _select_header_row(pd.DataFrame(preview_rows))
-    sheet_metadata = _extract_sheet_metadata(preview_rows, header_row)
-    header_values = list(preview_rows[header_row])
+    preview_frame = pd.DataFrame(preview_rows)
+    header_start, header_row = _hierarchical_header_rows(preview_frame)
+    sheet_metadata = _extract_sheet_metadata(preview_rows, header_start)
+    header_values = _combined_header_values(
+        preview_frame,
+        header_start,
+        header_row,
+    )
     max_data_width = preview_width
     rows = []
 
@@ -1143,7 +1211,11 @@ def ingest_excel_raw(
             return _ingest_excel_raw_openpyxl(workbook, sheet_name)
         finally:
             workbook.close()
-    df, actual_sheet, header_row = _read_excel_with_header_row(source_bytes, sheet_name)
+    df, actual_sheet, header_row = _read_excel_with_header_row(
+        source_bytes,
+        sheet_name,
+        support_hierarchical_headers=True,
+    )
     headers = [str(column) for column in df.columns]
     rows = []
     for source_index, values in zip(
@@ -1459,11 +1531,26 @@ def inspect_excel_workbook(file_bytes: bytes, password: str | None = None) -> di
 
     for s in sheets:
         try:
-            df, _, _ = _read_excel_with_header_row(file_bytes, s, workbook)
-            clean_cols = [
-                str(c) for c in df.columns
-                if not str(c).strip().lower().startswith("unnamed")
-            ]
+            df, _, _ = _read_excel_with_header_row(
+                file_bytes,
+                s,
+                workbook,
+                support_hierarchical_headers=True,
+            )
+            clean_cols = []
+            for column in df.columns:
+                header = str(column)
+                if not header.strip().lower().startswith("unnamed:"):
+                    clean_cols.append(header)
+                    continue
+                has_values = False
+                for index in range(len(df)):
+                    value = _sanitize(df.iloc[index][column])
+                    if value and value.lower() not in ("nan", "none", "-"):
+                        has_values = True
+                        break
+                if has_values:
+                    clean_cols.append(header)
             sheet_columns[s] = clean_cols
             sheet_row_counts[s] = len(df)
 

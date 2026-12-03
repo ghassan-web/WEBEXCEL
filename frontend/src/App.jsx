@@ -5,8 +5,7 @@ import ComparePage      from "./pages/ComparePage";
 import MappingRulesPage from "./pages/MappingRulesPage";
 import MasterPage       from "./pages/MasterPage";
 import OSCLNPage        from "./pages/OSCLNPage";
-import HistoryPage        from "./pages/HistoryPage";
-import LibraryPage        from "./pages/LibraryPage";
+import ActivityLogPage    from "./pages/ActivityLogPage";
 import UserManagementPage from "./pages/UserManagementPage";
 import UserGuidePage      from "./pages/UserGuidePage";
 
@@ -17,10 +16,10 @@ export default function App() {
   const navigateTo = useCallback((key) => {
     if (key === "library_os") {
       setLibTab("os");
-      setPage("library");
+      setPage("registry");
     } else if (key === "library_infopack") {
       setLibTab("infopack");
-      setPage("library");
+      setPage("registry");
     } else {
       setPage(key);
     }
@@ -33,8 +32,7 @@ export default function App() {
       case "mapping":  return <MappingRulesPage />;
       case "master":   return <MasterPage />;
       case "oscln":    return <OSCLNPage />;
-      case "history":  return <HistoryPage />;
-      case "library":  return <LibraryPage initialTab={libTab} />;
+      case "registry": return <ActivityLogPage initialTab={libTab} />;
       case "users":    return <UserManagementPage />;
       case "guide":    return <UserGuidePage    onNavigate={navigateTo} />;
       default:         return <OverviewPage onNavigate={navigateTo} />;

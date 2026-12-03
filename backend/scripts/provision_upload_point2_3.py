@@ -11,11 +11,12 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 load_dotenv(BACKEND_DIR / ".env")
 sys.path.insert(0, str(BACKEND_DIR))
 
-from app.models.database import engine
+from app.models.database import RESULT_SCHEMA, engine, webos_table
 from app.services.cedant_result_schema import (
     REQUIRED_FOREIGN_KEYS,
     RESULT_METADATA_COLUMNS,
     RESULT_METADATA_TYPES,
+    normalize_result_column_name,
     result_table_name,
     sql_type_for_field,
 )
@@ -41,9 +42,9 @@ def _result_plans(conn) -> dict[str, dict]:
             "SELECT DISTINCT ON (m.cedant_code, f.field_id) "
             "c.cedant_code, c.cedant_short_name, f.field_name, "
             "f.data_type, m.header_name "
-            "FROM rekonsiliasi.master_mapping_column m "
-            "JOIN rekonsiliasi.master_field f ON f.field_id = m.field_id "
-            "JOIN rekonsiliasi.master_oscedant_code c ON c.cedant_code = m.cedant_code "
+            "FROM " + webos_table("mapping_cedant") + " m "
+            "JOIN " + webos_table("master_field") + " f ON f.field_id = m.field_id "
+            "JOIN " + webos_table("oscedant_code") + " c ON c.cedant_code = m.cedant_code "
             "WHERE UPPER(BTRIM(f.dataset_type)) = 'OS CEDANT' "
             "AND f.default_source = 'column' "
             "AND m.header_name IS NOT NULL "
@@ -75,13 +76,47 @@ def _result_plans(conn) -> dict[str, dict]:
         plan["columns"][header] = {
             "sql_type": sql_type,
             "compatible_types": compatible_types,
+            "from_library_only": False,
+        }
+
+    library_rows = conn.execute(
+        text(
+            "SELECT c.cedant_code, c.cedant_short_name, hl.original_header "
+            "FROM " + webos_table("header_library") + " hl "
+            "JOIN " + webos_table("upload_table") + " ut ON ut.table_id = hl.table_id "
+            "JOIN " + webos_table("upload_batch") + " ub ON ub.batch_id = ut.batch_id "
+            "JOIN " + webos_table("oscedant_code") + " c "
+            "ON c.cedant_code = COALESCE(NULLIF(BTRIM(hl.cedant_code), ''), ub.cedant_code) "
+            "WHERE UPPER(COALESCE(NULLIF(BTRIM(hl.dataset_type), ''), ub.dataset_type)) = 'OS CEDANT' "
+            "AND ut.status IN ('ready', 'processed') "
+            "AND hl.original_header IS NOT NULL "
+            "AND BTRIM(hl.original_header) <> '' "
+            "ORDER BY c.cedant_code ASC, hl.column_index ASC, "
+            "hl.table_id ASC, hl.header_id ASC"
+        )
+    ).mappings()
+    for row in library_rows:
+        table_name = _result_table_name(row["cedant_short_name"])
+        plan = plans.setdefault(table_name, {"cedant_codes": set(), "columns": {}})
+        plan["cedant_codes"].add(row["cedant_code"])
+        existing_cf = {col.casefold(): col for col in plan["columns"]}
+        pg_col = normalize_result_column_name(
+            row["original_header"],
+            existing_by_casefold=existing_cf,
+        )
+        if not pg_col or pg_col.casefold() in existing_cf:
+            continue
+        plan["columns"][pg_col] = {
+            "sql_type": "TEXT",
+            "compatible_types": {"text", "varchar"},
+            "from_library_only": True,
         }
     return plans
 
 
 def _quoted_table(conn, table_name: str) -> str:
     preparer = conn.dialect.identifier_preparer
-    return f"{preparer.quote_schema('hasil_rekonsiliasi')}.{preparer.quote(table_name)}"
+    return f"{preparer.quote_schema(RESULT_SCHEMA)}.{preparer.quote(table_name)}"
 
 
 def _table_columns(conn, table_name: str) -> dict[str, dict]:
@@ -89,9 +124,9 @@ def _table_columns(conn, table_name: str) -> dict[str, dict]:
         text(
             "SELECT column_name, udt_name, is_nullable, is_identity, column_default "
             "FROM information_schema.columns "
-            "WHERE table_schema = 'hasil_rekonsiliasi' AND table_name = :table_name"
+            "WHERE table_schema = :result_schema AND table_name = :table_name"
         ),
-        {"table_name": table_name},
+        {"result_schema": RESULT_SCHEMA, "table_name": table_name},
     ).mappings()
     return {row["column_name"]: dict(row) for row in rows}
 
@@ -102,10 +137,10 @@ def _create_result_table(conn, table_name: str, plan: dict) -> None:
     constraints = [
         f"CONSTRAINT {q(f'fk_{table_name[:40]}_cedant')} "
         "FOREIGN KEY (cedant_code) "
-        "REFERENCES rekonsiliasi.master_oscedant_code (cedant_code)",
+        f"REFERENCES {webos_table('oscedant_code')} (cedant_code)",
         f"CONSTRAINT {q(f'fk_{table_name[:40]}_upload')} "
         "FOREIGN KEY (upload_table_id) "
-        "REFERENCES rekonsiliasi.upload_table (table_id)",
+        f"REFERENCES {webos_table('upload_table')} (table_id)",
         f"CONSTRAINT {q(f'uq_{table_name[:44]}_upload_row')} "
         "UNIQUE (upload_table_id, excel_row_number)",
     ]
@@ -144,11 +179,11 @@ def _unique_constraints(conn, table_name: str) -> list[set[str]]:
             "ON tc.constraint_schema = kcu.constraint_schema "
             "AND tc.table_name = kcu.table_name "
             "AND tc.constraint_name = kcu.constraint_name "
-            "WHERE tc.table_schema = 'hasil_rekonsiliasi' "
+            "WHERE tc.table_schema = :result_schema "
             "AND tc.table_name = :table_name AND tc.constraint_type = 'UNIQUE' "
             "ORDER BY tc.constraint_name, kcu.ordinal_position"
         ),
-        {"table_name": table_name},
+        {"result_schema": RESULT_SCHEMA, "table_name": table_name},
     ).mappings()
     by_name: dict[str, list[str]] = defaultdict(list)
     for row in rows:
@@ -175,10 +210,10 @@ def _foreign_keys(conn, table_name: str) -> set[tuple[str, str, str, str]]:
             "JOIN pg_attribute target_column ON target_column.attrelid = target_table.oid "
             "AND target_column.attnum = target_key.attnum "
             "WHERE constraint_row.contype = 'f' "
-            "AND source_schema.nspname = 'hasil_rekonsiliasi' "
+            "AND source_schema.nspname = :result_schema "
             "AND source_table.relname = :table_name"
         ),
-        {"table_name": table_name},
+        {"result_schema": RESULT_SCHEMA, "table_name": table_name},
     )
     return {tuple(row) for row in rows}
 
@@ -187,9 +222,9 @@ def _ensure_result_table(conn, table_name: str, plan: dict, apply: bool) -> list
     exists = conn.execute(
         text(
             "SELECT EXISTS (SELECT 1 FROM information_schema.tables "
-            "WHERE table_schema = 'hasil_rekonsiliasi' AND table_name = :table_name)"
+            "WHERE table_schema = :result_schema AND table_name = :table_name)"
         ),
-        {"table_name": table_name},
+        {"result_schema": RESULT_SCHEMA, "table_name": table_name},
     ).scalar_one()
     changes = []
     if not exists:
@@ -245,7 +280,10 @@ def _ensure_result_table(conn, table_name: str, plan: dict, apply: bool) -> list
                 f"{details['sql_type']}"
             )
             changes.append(f"tambah kolom sumber {header}")
-        elif column["udt_name"] not in details["compatible_types"]:
+        elif (
+            column["udt_name"] not in details["compatible_types"]
+            and not details.get("from_library_only")
+        ):
             raise ValueError(
                 f"Jenis kolom hasil {table_name}.{header} tidak cocok: "
                 f"{column['udt_name']} (harus {details['sql_type']})."
@@ -289,18 +327,19 @@ def run(apply: bool) -> bool:
     changes = []
     with engine.begin() as conn:
         schema_exists = conn.execute(
-            text("SELECT EXISTS (SELECT 1 FROM information_schema.schemata WHERE schema_name = 'hasil_rekonsiliasi')")
+            text("SELECT EXISTS (SELECT 1 FROM information_schema.schemata WHERE schema_name = :result_schema)"),
+            {"result_schema": RESULT_SCHEMA},
         ).scalar_one()
         if not schema_exists:
             raise ValueError(
-                "Schema hasil_rekonsiliasi belum ada; script tidak membuat schema."
+                f"Schema {RESULT_SCHEMA} belum ada; script tidak membuat schema."
             )
 
         plans = _result_plans(conn)
         for table_name, plan in plans.items():
             table_changes = _ensure_result_table(conn, table_name, plan, apply)
             changes.extend(
-                f"hasil_rekonsiliasi.{table_name}: {change}"
+                f"{RESULT_SCHEMA}.{table_name}: {change}"
                 for change in table_changes
             )
 

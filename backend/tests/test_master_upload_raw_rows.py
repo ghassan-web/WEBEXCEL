@@ -13,6 +13,7 @@ from app.routers.master import (
     _build_os_mapping_profiles,
     _cedant_result_table_name,
     _delete_cedant_result_period,
+    _detect_cedant_from_mapping,
     _extract_cedant_row,
     _extract_cedant_row_with_mapping,
     _has_cedant_result_values,
@@ -23,6 +24,7 @@ from app.routers.master import (
     _normalize_requested_mapping,
     _master_raw_row_lookup_key,
     _library_pending_sheets,
+    _lock_upload_period,
     _parse_dol,
     _raw_primary_key,
     _replace_cedant_master_period,
@@ -108,6 +110,81 @@ class AutoConfirmMappedSheetsTests(unittest.TestCase):
         self.assertEqual(sheets[2]["status"], "skipped")
         self.assertEqual(sheets[3]["status"], "needs_review")
         self.assertEqual(sheets[3]["error_message"], "Invalid row")
+
+
+class CedantAutoDetectionTests(unittest.TestCase):
+    def test_detects_cedant_from_os_mapping_without_dataset_type_name_error(self):
+        class FakeResult:
+            def __init__(self, rows):
+                self.rows = rows
+
+            def mappings(self):
+                return self
+
+            def all(self):
+                return self.rows
+
+        class FakeDatabase:
+            def __init__(self):
+                self.query_count = 0
+
+            def execute(self, *_args, **_kwargs):
+                self.query_count += 1
+                if self.query_count == 1:
+                    return FakeResult(
+                        [
+                            {
+                                "cedant_code": "C001",
+                                "cedant_name": "Cedant One",
+                                "excel_name": "Claim No",
+                                "field_name": "doc_no",
+                                "argument": {"sheet_names": ["Claims"]},
+                            }
+                        ]
+                    )
+                return FakeResult([])
+
+        detected = _detect_cedant_from_mapping(
+            FakeDatabase(),
+            [{"data": {"Claim No": "CLM-001"}}],
+            "Claims",
+        )
+
+        self.assertEqual(detected, ("C001", "Cedant One"))
+
+
+class UploadPeriodLockTests(unittest.TestCase):
+    def test_infopack_period_lock_does_not_touch_master_tables(self):
+        class FakeResult:
+            def scalar_one(self):
+                return False
+
+        class FakeDatabase:
+            def __init__(self):
+                self.executed = []
+
+            def execute(self, query, parameters=None):
+                self.executed.append((str(query), parameters or {}))
+                return FakeResult()
+
+        database = FakeDatabase()
+
+        replace_period = _lock_upload_period(
+            database,
+            cedant_code="LA089",
+            month=1,
+            year=2025,
+            batch_id=10,
+        )
+
+        self.assertTrue(replace_period)
+        self.assertEqual(len(database.executed), 2)
+        self.assertTrue(
+            all(query.lstrip().startswith("SELECT") for query, _ in database.executed)
+        )
+        self.assertFalse(
+            any("master_os_infopack_web" in query for query, _ in database.executed)
+        )
 
 
 class DuplicateRequestedMappingTests(unittest.TestCase):
@@ -263,6 +340,9 @@ class UploadTableSkipTests(unittest.TestCase):
             def scalar_one(self):
                 return self.scalar_value
 
+            def scalar(self):
+                return self.scalar_value
+
         class FakeJob:
             status = "processing"
 
@@ -275,9 +355,11 @@ class UploadTableSkipTests(unittest.TestCase):
             def execute(self, query, parameters=None):
                 query_text = str(query)
                 self.statements.append((query_text, parameters))
+                if "information_schema.tables" in query_text:
+                    return FakeResult(scalar_value=1)
                 if "SELECT t.table_id, t.batch_id" in query_text:
                     return FakeResult(row=context)
-                if "SELECT COUNT(*) FROM rekonsiliasi.upload_table" in query_text:
+                if "SELECT COUNT(*) FROM public.webos_upload_table" in query_text:
                     return FakeResult(scalar_value=0)
                 return FakeResult()
 
@@ -386,12 +468,12 @@ class CedantMasterWriteTests(unittest.TestCase):
         updates = [
             parameters
             for query, parameters in database.executed
-            if query.startswith("UPDATE rekonsiliasi.master_os_cedant_web")
+            if query.startswith("UPDATE public.master_os_cedant_web")
         ]
         inserts = [
             parameters
             for query, parameters in database.executed
-            if query.startswith("INSERT INTO rekonsiliasi.master_os_cedant_web")
+            if query.startswith("INSERT INTO public.master_os_cedant_web")
         ]
         self.assertEqual(stats, {"inserted": 0, "skipped": 0, "updated": 1})
         self.assertEqual(updates[0][0]["id"], 7)
@@ -406,7 +488,7 @@ class CedantMasterWriteTests(unittest.TestCase):
         inserts = [
             parameters
             for query, parameters in database.executed
-            if query.startswith("INSERT INTO rekonsiliasi.master_os_cedant_web")
+            if query.startswith("INSERT INTO public.master_os_cedant_web")
         ]
         self.assertEqual(stats, {"inserted": 1, "skipped": 0, "updated": 0})
         self.assertEqual(inserts[0][0]["month"], 2)
@@ -440,7 +522,7 @@ class CedantMasterWriteTests(unittest.TestCase):
         delete_query, delete_parameters = next(
             (query, parameters)
             for query, parameters in database.executed
-            if query.startswith("DELETE FROM rekonsiliasi.master_os_cedant_web")
+            if query.startswith("DELETE FROM public.master_os_cedant_web")
         )
         self.assertEqual(deleted, (3, True))
         self.assertIn("AND month = :month AND year = :year", delete_query)
@@ -479,7 +561,7 @@ class CedantMasterWriteTests(unittest.TestCase):
         self.assertEqual(deleted, (0, False))
         self.assertFalse(
             any(
-                query.startswith("DELETE FROM rekonsiliasi.master_os_infopack_web")
+                query.startswith("DELETE FROM public.master_os_infopack_web")
                 for query, _ in database.executed
             )
         )
@@ -513,7 +595,7 @@ class CedantMasterWriteTests(unittest.TestCase):
         delete_query, delete_parameters = next(
             (query, parameters)
             for query, parameters in database.executed
-            if query.startswith("DELETE FROM rekonsiliasi.master_os_infopack_web")
+            if query.startswith("DELETE FROM public.master_os_infopack_web")
         )
         self.assertEqual(deleted, (8, True))
         self.assertIn("AND month = :month AND year = :year", delete_query)
@@ -526,6 +608,9 @@ class CedantMasterWriteTests(unittest.TestCase):
         class FakePreparer:
             def quote(self, identifier):
                 return f'"{identifier}"'
+
+            def quote_schema(self, identifier):
+                return identifier
 
         class FakeDialect:
             identifier_preparer = FakePreparer()
@@ -551,7 +636,7 @@ class CedantMasterWriteTests(unittest.TestCase):
 
         deleted = _delete_cedant_result_period(
             database,
-            table_name="os_claim_cedant_aca",
+            table_name="webos_claim_cedant_aca",
             cedant_code="9A011",
             month=1,
             year=2025,
@@ -559,7 +644,7 @@ class CedantMasterWriteTests(unittest.TestCase):
 
         query, parameters = database.executed[0]
         self.assertEqual(deleted, 14)
-        self.assertIn('DELETE FROM hasil_rekonsiliasi."os_claim_cedant_aca"', query)
+        self.assertIn('DELETE FROM public."webos_claim_cedant_aca"', query)
         self.assertIn("reporting_month = :month", query)
         self.assertIn("reporting_year = :year", query)
         self.assertEqual(
@@ -639,18 +724,18 @@ class CedantRowExtractionTests(unittest.TestCase):
 
 class CedantResultTableNameTests(unittest.TestCase):
     def test_builds_table_name_from_cedant_short_name(self):
-        self.assertEqual(_cedant_result_table_name("ACA"), "os_claim_cedant_aca")
+        self.assertEqual(_cedant_result_table_name("ACA"), "webos_claim_cedant_aca")
         self.assertEqual(
             _cedant_result_table_name("AON B INA"),
-            "os_claim_cedant_aon_b_ina",
+            "webos_claim_cedant_aon_b_ina",
         )
         self.assertEqual(
             _cedant_result_table_name("ACA", "INFOPACK"),
-            "os_claim_infopack_aca",
+            "webos_claim_infopack_aca",
         )
         self.assertEqual(
             _cedant_result_table_name("AON B INA", "INFOPACK"),
-            "os_claim_infopack_aon_b_ina",
+            "webos_claim_infopack_aon_b_ina",
         )
 
     def test_rejects_empty_or_overlong_table_names(self):
@@ -668,6 +753,10 @@ class InfopackResultTableWriteTests(unittest.TestCase):
             @staticmethod
             def quote(identifier):
                 return f'"{identifier}"'
+
+            @staticmethod
+            def quote_schema(identifier):
+                return identifier
 
         class FakeDialect:
             identifier_preparer = FakePreparer()
@@ -767,7 +856,7 @@ class InfopackResultTableWriteTests(unittest.TestCase):
                 dataset_type="INFOPACK",
             )
 
-        self.assertEqual(table_name, "os_claim_infopack_aca")
+        self.assertEqual(table_name, "webos_claim_infopack_aca")
         self.assertEqual((inserted, replaced), (1, 1))
         resolve_columns.assert_called_once()
         self.assertEqual(
@@ -780,11 +869,11 @@ class InfopackResultTableWriteTests(unittest.TestCase):
             "Class Code",
         )
         insert_sql, parameters = database.executed[-1]
-        self.assertIn('hasil_rekonsiliasi."os_claim_infopack_aca"', insert_sql)
+        self.assertIn('public."webos_claim_infopack_aca"', insert_sql)
         delete_query, delete_parameters = next(
             (query, parameters)
             for query, parameters in database.executed
-            if query.startswith("DELETE FROM hasil_rekonsiliasi.")
+            if query.startswith("DELETE FROM public.")
         )
         self.assertIn("reporting_month = :month", delete_query)
         self.assertIn("reporting_year = :year", delete_query)
@@ -801,6 +890,161 @@ class InfopackResultTableWriteTests(unittest.TestCase):
         self.assertEqual(row["value_8"], date(2021, 2, 18))
         self.assertIsNone(row["value_9"])
         self.assertNotIn('"COB"', insert_sql)
+
+    def test_skips_unmapped_header_library_columns_in_cedant_result_table(self):
+        class FakePreparer:
+            @staticmethod
+            def quote(identifier):
+                return f'"{identifier}"'
+
+            @staticmethod
+            def quote_schema(identifier):
+                return identifier
+
+        class FakeDialect:
+            identifier_preparer = FakePreparer()
+
+        class FakeBind:
+            dialect = FakeDialect()
+
+        class FakeResult:
+            def __init__(self, *, scalar=None, rows=(), rowcount=1):
+                self._scalar = scalar
+                self._rows = rows
+                self.rowcount = rowcount
+
+            def scalar(self):
+                return self._scalar
+
+            def all(self):
+                return self._rows
+
+            def mappings(self):
+                return self
+
+            def __iter__(self):
+                return iter(self._rows)
+
+        result_columns = (
+            ("id", "int8"),
+            ("cedant_code", "varchar"),
+            ("class_code", "varchar"),
+            ("upload_table_id", "int8"),
+            ("excel_row_number", "int4"),
+            ("reporting_month", "int4"),
+            ("reporting_year", "int4"),
+            ("file_name", "text"),
+            ("sheet_name", "text"),
+            ("created_at", "timestamptz"),
+            ("No", "text"),
+            ("Claim Ref", "text"),
+            ("DOL", "date"),
+            ("Broker", "text"),
+            ("Outstanding", "numeric"),
+        )
+
+        class FakeDatabase:
+            def __init__(self):
+                self.executed = []
+
+            def get_bind(self):
+                return FakeBind()
+
+            def execute(self, query, parameters=None):
+                query_text = str(query)
+                self.executed.append((query_text, parameters or {}))
+                if "SELECT cedant_short_name" in query_text:
+                    return FakeResult(scalar="ACA")
+                if "FROM public.webos_header_library" in query_text:
+                    return FakeResult(
+                        rows=[
+                            (22, 1, 1, "No"),
+                            (22, 2, 2, "Claim Ref"),
+                            (22, 3, 3, "DOL"),
+                            (22, 4, 4, "Broker"),
+                            (22, 5, 5, "Outstanding"),
+                        ]
+                    )
+                if "SELECT column_name, udt_name" in query_text:
+                    return FakeResult(
+                        rows=[
+                            {
+                                "column_name": name,
+                                "udt_name": udt,
+                                "is_nullable": "YES",
+                                "is_identity": "NO",
+                                "column_default": None,
+                            }
+                            for name, udt in result_columns
+                        ]
+                    )
+                if "SELECT column_name FROM information_schema.columns" in query_text:
+                    return FakeResult(rows=[(name,) for name, _ in result_columns])
+                return FakeResult(rowcount=1)
+
+        database = FakeDatabase()
+        mapping = {
+            "loss_ref": "Claim Ref",
+            "dol": "DOL",
+            "outstanding": "Outstanding",
+        }
+        source_data = {
+            "No": "1",
+            "Claim Ref": "CLM-999",
+            "DOL": "14/03/2025",
+            "Broker": "AON",
+            "Outstanding": "500.00",
+        }
+        normalized = {
+            "doc_no": "CLM-999",
+            "dol": date(2025, 3, 14),
+            "outstanding": Decimal("500.00"),
+        }
+
+        with (
+            patch(
+                "app.routers.master.resolve_result_columns",
+                return_value={
+                    "loss_ref": "Claim Ref",
+                    "dol": "DOL",
+                    "outstanding": "Outstanding",
+                },
+            ),
+            patch("app.routers.master.ensure_result_table") as ensure_mock,
+        ):
+            table_name, inserted, replaced = _write_cedant_result_rows(
+                database,
+                cedant_code="9A011",
+                table_id=22,
+                month=3,
+                year=2025,
+                file_name="claims.xlsx",
+                sheet_name="Claims",
+                mapping=mapping,
+                catalog=[
+                    {"field_name": "loss_ref", "data_type": "text"},
+                    {"field_name": "dol", "data_type": "date"},
+                    {"field_name": "outstanding", "data_type": "decimal"},
+                ],
+                rows=[(source_data, normalized, 2)],
+                replace_period=False,
+                dataset_type="OS CEDANT",
+            )
+
+        self.assertEqual(table_name, "webos_claim_cedant_aca")
+        self.assertEqual((inserted, replaced), (1, 0))
+        ensure_mock.assert_called_once()
+        self.assertIsNone(ensure_mock.call_args.kwargs["library_columns"])
+        self.assertEqual(
+            ensure_mock.call_args.kwargs["column_order"],
+            ["Claim Ref", "DOL", "Outstanding"],
+        )
+        insert_sql, parameters = database.executed[-1]
+        self.assertNotIn('"No"', insert_sql)
+        self.assertNotIn('"Broker"', insert_sql)
+        self.assertEqual(parameters[0]["value_4"], "CLM-999")
+        self.assertEqual(parameters[0]["value_5"], date(2025, 3, 14))
+        self.assertEqual(parameters[0]["value_6"], Decimal("500.00"))
 
 
 class WorkflowCedantValidationTests(unittest.TestCase):
@@ -871,7 +1115,7 @@ class CedantMappingProfileTests(unittest.TestCase):
         self.assertEqual(result["insured"], "Insured Name")
         self.assertEqual(result["gross"], "Gross Amount")
         self.assertTrue(
-            any("FROM rekonsiliasi.master_mapping_column_infopack" in query
+            any("FROM public.webos_master_mapping_column_infopack" in query
                 for query in database.queries)
         )
 
@@ -1072,6 +1316,9 @@ class CedantMappingProfileTests(unittest.TestCase):
             def scalar(self):
                 return self.scalar_value
 
+            def scalar_one_or_none(self):
+                return None
+
             def __iter__(self):
                 return iter(self.rows)
 
@@ -1081,7 +1328,7 @@ class CedantMappingProfileTests(unittest.TestCase):
 
             def execute(self, query, parameters=None):
                 query_text = str(query)
-                if "SELECT cedant_code FROM rekonsiliasi.master_oscedant_code" in query_text:
+                if "SELECT cedant_code FROM public.webos_master_oscedant_code" in query_text:
                     return FakeResult([("LC011",)])
                 if "SELECT field_id, field_name" in query_text:
                     return FakeResult(catalog)
@@ -1089,7 +1336,7 @@ class CedantMappingProfileTests(unittest.TestCase):
                     return FakeResult(scalar_value=3)
                 if "SELECT MAX(t.mapping_version)" in query_text:
                     return FakeResult(scalar_value=4)
-                if "INSERT INTO rekonsiliasi.master_mapping_column_infopack" in query_text:
+                if "INSERT INTO public.webos_master_mapping_column_infopack" in query_text:
                     self.inserted_table = "infopack"
                 return FakeResult()
 
@@ -1382,6 +1629,9 @@ class CedantMappingProfileTests(unittest.TestCase):
             def scalar(self):
                 return self.scalar_value
 
+            def scalar_one_or_none(self):
+                return None
+
         class FakeDatabase:
             def __init__(self):
                 self.inserted = []
@@ -1390,7 +1640,7 @@ class CedantMappingProfileTests(unittest.TestCase):
 
             def execute(self, query, parameters=None):
                 query_text = str(query)
-                if "SELECT cedant_code FROM rekonsiliasi.master_oscedant_code" in query_text:
+                if "SELECT cedant_code FROM public.webos_master_oscedant_code" in query_text:
                     return FakeResult([("LC011",)])
                 if "SELECT field_id, field_name" in query_text:
                     return FakeResult(catalog)
@@ -1398,7 +1648,7 @@ class CedantMappingProfileTests(unittest.TestCase):
                     return FakeResult(scalar_value=4)
                 if "SELECT MAX(t.mapping_version)" in query_text:
                     return FakeResult(scalar_value=6)
-                if "INSERT INTO rekonsiliasi.master_mapping_column" in query_text:
+                if "INSERT INTO public.webos_master_mapping_column_cedant" in query_text:
                     self.inserted.extend(parameters)
                 return FakeResult()
 
@@ -1439,8 +1689,11 @@ class CedantMappingProfileTests(unittest.TestCase):
 
 class MasterDataFilteringTests(unittest.TestCase):
     class FakeResult:
+        def __init__(self, scalar_value=0):
+            self.scalar_value = scalar_value
+
         def scalar(self):
-            return 0
+            return self.scalar_value
 
         def mappings(self):
             return self
@@ -1466,7 +1719,10 @@ class MasterDataFilteringTests(unittest.TestCase):
             self.executed = []
 
         def execute(self, query, parameters=None):
-            self.executed.append((str(query), parameters or {}))
+            query_text = str(query)
+            if "information_schema.tables" in query_text:
+                return MasterDataFilteringTests.FakeResult(scalar_value=1)
+            self.executed.append((query_text, parameters or {}))
             return MasterDataFilteringTests.FakeResult()
 
         def query(self, *_args):

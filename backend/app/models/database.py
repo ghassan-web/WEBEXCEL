@@ -31,7 +31,37 @@ db_schema = os.getenv("DB_SCHEMA", "").strip()
 if db_schema and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]*", db_schema):
     raise RuntimeError("DB_SCHEMA must be a valid PostgreSQL schema name.")
 
-connect_args = {"connect_timeout": 5}
+WEBOS_SCHEMA = db_schema or "public"
+RESULT_SCHEMA = os.getenv("RESULT_SCHEMA", "").strip() or WEBOS_SCHEMA
+if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]*", RESULT_SCHEMA):
+    raise RuntimeError("RESULT_SCHEMA must be a valid PostgreSQL schema name.")
+
+
+def _validated_identifier(env_name: str, default: str) -> str:
+    value = os.getenv(env_name, default).strip() or default
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]*", value):
+        raise RuntimeError(f"{env_name} must be a valid PostgreSQL identifier.")
+    return value
+
+
+WEBOS_TABLES = {
+    "header_library": _validated_identifier("WEBOS_HEADER_LIBRARY_TABLE", "webos_header_library"),
+    "master_class_code": _validated_identifier("WEBOS_CLASS_CODE_TABLE", "webos_master_class_code"),
+    "master_field": _validated_identifier("WEBOS_MASTER_FIELD_TABLE", "webos_master_field"),
+    "mapping_cedant": _validated_identifier("WEBOS_MAPPING_CEDANT_TABLE", "webos_master_mapping_column_cedant"),
+    "mapping_infopack": _validated_identifier("WEBOS_MAPPING_INFOPACK_TABLE", "webos_master_mapping_column_infopack"),
+    "oscedant_code": _validated_identifier("WEBOS_OSCEDANT_CODE_TABLE", "webos_master_oscedant_code"),
+    "raw_rows": _validated_identifier("WEBOS_RAW_ROWS_TABLE", "webos_master_raw_rows"),
+    "upload_batch": _validated_identifier("WEBOS_UPLOAD_BATCH_TABLE", "webos_upload_batch"),
+    "upload_table": _validated_identifier("WEBOS_UPLOAD_TABLE", "webos_upload_table"),
+}
+
+
+def webos_table(key: str) -> str:
+    return f"{WEBOS_SCHEMA}.{WEBOS_TABLES[key]}"
+
+connect_timeout = int(os.getenv("DB_CONNECT_TIMEOUT", "20").strip() or "20")
+connect_args = {"connect_timeout": connect_timeout}
 if db_schema:
     connect_args["options"] = f"-c search_path={db_schema},public"
 

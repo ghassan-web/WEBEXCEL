@@ -55,11 +55,11 @@ const WORKFLOW_STEPS = [
   },
   {
     step: "06",
-    title: "File Library, Header Library & Audit Log",
-    desc: "Kelola riwayat berkas yang telah masuk ke Master Data, telusuri katalog header unik per sheet di Header Library, dan pantau seluruh jejak audit aktivitas pada Activity Log.",
+    title: "Activity Log",
+    desc: "Telusuri riwayat file upload ke Master Data dan katalog header unik per sheet.",
     icon: BookOpenIcon,
-    target: "library",
-    actionLabel: "Buka Library",
+    target: "registry",
+    actionLabel: "Buka Activity Log",
   },
 ];
 
@@ -160,7 +160,7 @@ export default function UserGuidePage({ onNavigate }) {
                   Multi-Format Workbook &amp; Raw Column Preservation
                 </p>
                 <p className="text-[var(--color-ink-body)] leading-relaxed">
-                  Platform mendukung penuh file Excel (.xlsx, .xls, .xlsm, .xlsb), termasuk workbook yang diproteksi password (seperti KB Insurance). Hanya field inti terstandarisasi yang dipromosikan menjadi kolom utama database, sementara seluruh kolom asli dari file cedant tetap tersimpan utuh dan dapat diakses melalui Master Data &amp; Header Library.
+                  Platform mendukung penuh file Excel (.xlsx, .xls, .xlsm, .xlsb), termasuk workbook yang diproteksi password (seperti KB Insurance). Hanya field inti terstandarisasi yang dipromosikan menjadi kolom utama database, sementara seluruh kolom asli dari file cedant tetap tersimpan utuh dan dapat diakses melalui Master Data &amp; Header Catalog.
                 </p>
               </div>
             </div>
@@ -194,7 +194,7 @@ export default function UserGuidePage({ onNavigate }) {
                     </span>
                   </div>
                   <p className="text-[var(--color-ink-muted)] text-xs leading-relaxed">
-                    Saat konfirmasi upload selesai, sistem menyimpan field inti terstruktur sekaligus mempertahankan seluruh pasangan kolom-nilai asli dari Excel di JSONB dan mencatat struktur kolom di <strong>Header Library</strong> beserta versi mapping aktif.
+                    Saat konfirmasi upload selesai, sistem menyimpan field inti terstruktur sekaligus mempertahankan seluruh pasangan kolom-nilai asli dari Excel di JSONB dan mencatat struktur kolom di <strong>Header Catalog</strong> beserta versi mapping aktif.
                   </p>
                 </div>
               </div>

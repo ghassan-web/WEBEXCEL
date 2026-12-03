@@ -1,3 +1,4 @@
+import json
 import unittest
 from datetime import date
 from decimal import Decimal
@@ -13,14 +14,18 @@ from app.routers.master import (
     _auto_mapping_for_catalog,
     _auto_match_headers_for_sheet,
     _build_workflow_infopack_row,
-    _is_infopack_summary_sheet,
     _match_infopack_mapping_header,
     _find_identical_mapping_version,
     _extract_infopack_row,
+    _infer_headerless_loss_ref,
     _is_infopack_summary_row,
     _infopack_rule_mapping,
+    _missing_infopack_mapping_rule_fields,
     _normalize_requested_mapping,
+    _raw_value,
+    _select_legacy_mapping_version,
     _suggest_existing_mapping,
+    _table_headers,
     _target_schema_for_catalog,
     _validate_required_mapping_catalog,
     _validate_infopack_headers,
@@ -37,7 +42,7 @@ class InfopackUploadValidationTests(unittest.TestCase):
     def test_master_and_upload_archive_models_use_rekonsiliasi_schema(self):
         for model in (MasterOsCedant, MasterOsInfopack, MasterRawRow, ScannedSchema):
             with self.subTest(model=model.__name__):
-                self.assertEqual(model.__table__.schema, "rekonsiliasi")
+                self.assertEqual(model.__table__.schema, "public")
 
     def setUp(self):
         self.headers = [
@@ -75,17 +80,63 @@ class InfopackUploadValidationTests(unittest.TestCase):
         self.assertEqual(row["loss_ref"], "CLM-001")
         self.assertEqual(row["surplus_outstanding"], "750.00")
 
-    def test_rejects_missing_required_header(self):
-        headers = ["Loss Ref", "DOL", "COB", "Gross"]
+    def test_extracts_and_accepts_blank_values_when_headers_exist(self):
+        row = _extract_infopack_row(
+            {
+                "data": {
+                    "Loss Ref": "CLM-001",
+                    "Date of Loss": None,
+                    "COB": "Property",
+                    "Gross": None,
+                    "TSI": None,
+                    "Surplus Outstanding": None,
+                    "Insured Name": "Example insured",
+                }
+            },
+            "C001",
+            "3",
+            "2025",
+            "infopack.xlsx",
+            "Sheet1",
+            0,
+            self.mapping,
+        )
+
+        self.assertIsNone(row["dol"])
+        self.assertIsNone(row["gross"])
+        self.assertIsNone(row["surplus_outstanding"])
+        _validate_infopack_rows({0: row})
+
+    def test_infopack_headers_require_loss_ref_and_dol_but_not_optional_fields(self):
+        headers = ["Gross", "Policy Number"]
         mapping = _auto_match_headers_for_sheet(headers, True, {})
 
         with self.assertRaises(HTTPException) as raised:
             _validate_infopack_headers(headers, mapping)
+        self.assertIn("Loss Ref", raised.exception.detail)
+        self.assertIn("DOL", raised.exception.detail)
 
-        self.assertEqual(raised.exception.status_code, 422)
-        self.assertIn("Surplus Outstanding atau QS Outstanding", raised.exception.detail)
+        headers.extend(["Claim No", "Date of Loss"])
+        mapping = _auto_match_headers_for_sheet(headers, True, {})
+        _validate_infopack_headers(headers, mapping)
 
-    def test_rejects_rows_with_invalid_required_values(self):
+    def test_infopack_headers_ignore_unavailable_optional_source(self):
+        _validate_infopack_headers(
+            ["Claim No", "Date of Loss", "Gross"],
+            {
+                "loss_ref": "Claim No",
+                "dol": "Date of Loss",
+                "gross": "Claim Amount",
+            },
+        )
+
+    def test_infopack_headers_allow_missing_optional_fields(self):
+        headers = ["Loss Ref", "DOL", "COB"]
+        mapping = _auto_match_headers_for_sheet(headers, True, {})
+
+        _validate_infopack_headers(headers, mapping)
+
+    def test_rejects_rows_with_invalid_mapped_values(self):
         row = _extract_infopack_row(
             {
                 "data": {
@@ -113,28 +164,40 @@ class InfopackUploadValidationTests(unittest.TestCase):
         self.assertIn("DOL", raised.exception.detail)
         self.assertIn("Gross", raised.exception.detail)
 
-    def test_workflow_validation_reports_actual_excel_row(self):
+    def test_workflow_validation_allows_blank_mapped_values(self):
         row = {
             "loss_ref": "CLM-001",
             "dol": None,
             "cob": "Property",
-            "gross": Decimal("12.50"),
-            "surplus_outstanding": Decimal("25.00"),
+            "gross": None,
+            "surplus_outstanding": None,
+            "qs_outstanding": None,
         }
 
+        _validate_infopack_rows({8: row}, row_numbers_are_excel=True)
+
+    def test_workflow_validation_reports_invalid_values_with_actual_excel_row(self):
+        row = {
+            "loss_ref": "CLM-001",
+            "dol": None,
+            "_raw_dol": "not-a-date",
+            "gross": None,
+            "_raw_gross": "not-a-number",
+            "surplus_outstanding": Decimal("25.00"),
+        }
         with self.assertRaises(HTTPException) as raised:
             _validate_infopack_rows({8: row}, row_numbers_are_excel=True)
 
         self.assertIn("baris Excel: 8", raised.exception.detail)
+        self.assertIn("DOL", raised.exception.detail)
+        self.assertIn("Gross", raised.exception.detail)
 
-    def test_workflow_accepts_either_outstanding_share_mapping(self):
+    def test_workflow_accepts_infopack_mapping_with_core_fields(self):
         complete, missing = _workflow_mapping_status(
             {
                 "loss_ref": "Claim Ref",
                 "dol": "Date of Loss",
-                "gross": "Gross",
                 "cob": "COB",
-                "qs_outstanding": "QS OS",
             },
             "INFOPACK",
         )
@@ -142,39 +205,50 @@ class InfopackUploadValidationTests(unittest.TestCase):
         self.assertTrue(complete)
         self.assertEqual(missing, [])
 
-    def test_workflow_requires_at_least_one_outstanding_share_mapping(self):
+    def test_workflow_does_not_require_optional_amount_mappings(self):
         complete, missing = _workflow_mapping_status(
             {
                 "loss_ref": "Claim Ref",
                 "dol": "Date of Loss",
-                "gross": "Gross",
-                "cob": "COB",
+                "class_code": "COB",
             },
             "INFOPACK",
         )
 
-        self.assertFalse(complete)
-        self.assertIn("infopack_outstanding", missing)
+        self.assertTrue(complete)
+        self.assertEqual(missing, [])
 
-    def test_class_code_is_optional_without_a_mapping_rule_and_required_with_one(self):
+    def test_infopack_requires_loss_ref_and_dol_only(self):
         mapping = {
-            "loss_ref": "Claim Ref",
-            "dol": "Date of Loss",
             "gross": "Gross",
-            "qs_outstanding": "QS OS",
+            "policy_number": "Policy Number",
         }
 
         self.assertEqual(
             _workflow_mapping_status(mapping, "INFOPACK"),
+            (False, ["loss_ref", "dol"]),
+        )
+        self.assertEqual(
+            _workflow_mapping_status(
+                {
+                    **mapping,
+                    "loss_ref": "Claim No",
+                    "dol": "Date of Loss",
+                },
+                "INFOPACK",
+            ),
             (True, []),
         )
         self.assertEqual(
             _workflow_mapping_status(
-                mapping,
+                {},
                 "INFOPACK",
-                required_mapping_fields={"class_code"},
+                required_mapping_fields={
+                    "loss_ref", "class_code", "dol", "gross",
+                    "surplus_outstanding", "qs_outstanding",
+                },
             ),
-            (False, ["class_code"]),
+            (False, ["loss_ref", "dol"]),
         )
 
     def test_infopack_row_validation_allows_missing_class_code(self):
@@ -227,6 +301,24 @@ class InfopackUploadValidationTests(unittest.TestCase):
             )
         )
 
+    def test_skips_repeated_header_rows_even_when_claim_ref_header_is_populated(self):
+        data = {
+            "CLAIM NO": "CLAIM NO",
+            "DOL": "DOL",
+            "ARTARINDO SHARE": "ARTARINDO SHARE",
+            "SURPLUS": "SURPLUS",
+            "QUOTA SHARE": "QUOTA SHARE",
+        }
+        mapping = {
+            "loss_ref": "CLAIM NO",
+            "dol": "DOL",
+            "gross": "ARTARINDO SHARE",
+            "surplus_outstanding": "SURPLUS",
+            "qs_outstanding": "QUOTA SHARE",
+        }
+
+        self.assertTrue(_is_infopack_summary_row(data, mapping))
+
     def test_workflow_accepts_qs_value_when_surplus_is_empty(self):
         _validate_infopack_rows(
             {
@@ -263,14 +355,22 @@ class InfopackUploadValidationTests(unittest.TestCase):
         catalog = [
             {"field_id": 1, "field_name": "loss_ref", "data_type": "text", "default_source": "column"},
             {"field_id": 2, "field_name": "class_code", "data_type": "text", "default_source": "column"},
-            {"field_id": 3, "field_name": "gross", "data_type": "numeric", "default_source": "column"},
+            {"field_id": 3, "field_name": "dol", "data_type": "date", "default_source": "column"},
+            {"field_id": 4, "field_name": "gross", "data_type": "numeric", "default_source": "column"},
         ]
 
         schema = _target_schema_for_catalog("INFOPACK", catalog)
 
         self.assertEqual(
             [field["dbField"] for field in schema],
-            ["loss_ref", "class_code", "gross"],
+            ["loss_ref", "class_code", "dol", "gross"],
+        )
+        required_fields = {
+            field["dbField"] for field in schema if field["required"]
+        }
+        self.assertEqual(required_fields, {"loss_ref", "dol"})
+        self.assertFalse(
+            next(field for field in schema if field["dbField"] == "gross")["required"]
         )
 
     def test_legacy_cob_mapping_is_normalized_to_class_code(self):
@@ -300,7 +400,7 @@ class InfopackUploadValidationTests(unittest.TestCase):
 
         self.assertIn("hanya dapat dipetakan ke satu kolom", raised.exception.detail)
 
-    def test_review_mapping_exposes_only_one_class_code_cob_field(self):
+    def test_review_mapping_exposes_cob_as_optional(self):
         context = {
             "dataset_type": "INFOPACK",
             "cedant_code": "LB003",
@@ -320,10 +420,7 @@ class InfopackUploadValidationTests(unittest.TestCase):
             {"field_name": "cob", "default_source": "column"},
         ]
 
-        for rule_fields, expected_required in (
-            (set(), False),
-            ({"class_code"}, True),
-        ):
+        for rule_fields in (set(), {"class_code"}):
             with self.subTest(rule_fields=rule_fields):
                 with (
                     patch(
@@ -363,9 +460,10 @@ class InfopackUploadValidationTests(unittest.TestCase):
                     [field["field_name"] for field in fields],
                     ["class_code"],
                 )
-                self.assertEqual(fields[0]["required"], expected_required)
+                self.assertFalse(fields[0]["required"])
+                self.assertIsNone(fields[0]["required_any_group"])
 
-    def test_missing_class_code_header_does_not_make_sheet_mapping_incomplete(self):
+    def test_missing_cob_header_does_not_block_upload(self):
         class FakeResult:
             def mappings(self):
                 return self
@@ -635,8 +733,6 @@ class InfopackUploadValidationTests(unittest.TestCase):
             "gross": "GROSS CLAIM",
             "surplus_outstanding": "SURPLUS",
         }
-        self.assertTrue(_is_infopack_summary_sheet({"cob": "COB", "qs_outstanding": "QS"}))
-        self.assertFalse(_is_infopack_summary_sheet(mapping))
         self.assertEqual(_match_infopack_mapping_header("PLA No.", ["PLA"]), "PLA")
         self.assertEqual(
             _workflow_mapping_status(mapping, "INFOPACK", context),
@@ -720,7 +816,7 @@ class InfopackUploadValidationTests(unittest.TestCase):
 
         self.assertEqual(mapping, {"loss_ref": "CLAIM NO"})
 
-    def test_infopack_active_rules_block_guesses_for_unconfigured_columns(self):
+    def test_infopack_rule_mapping_falls_back_to_unambiguous_equivalent_headers(self):
         catalog = [
             {"field_name": field, "default_source": "column"}
             for field in (
@@ -757,34 +853,260 @@ class InfopackUploadValidationTests(unittest.TestCase):
             {
                 "loss_ref": "Claim Reference No",
                 "dol": "Date of Loss",
+                "insured": "Insured Name",
+                "gross": "Gross Claim Amount",
+                "surplus_outstanding": "Surplus Outstanding",
             },
         )
 
-    def test_infopack_upload_mapping_must_match_active_rules(self):
-        _validate_infopack_mapping_rules(
-            {"loss_ref": "CLAIM NO"},
-            {"loss_ref": "Claim No"},
-            {"loss_ref"},
+    def test_infopack_rule_mapping_does_not_guess_between_duplicate_semantic_headers(self):
+        catalog = [{"field_name": "gross", "default_source": "column"}]
+        mapping = _infopack_rule_mapping(
+            ["CLAIM AMOUNT 2024", "CLAIM AMOUNT 2025"],
+            catalog,
+            {"gross": "Gross"},
         )
 
-        _validate_infopack_mapping_rules({}, {}, set())
+        self.assertEqual(mapping, {})
 
-        with self.assertRaises(HTTPException) as raised:
-            _validate_infopack_mapping_rules(
-                {"loss_ref": "Other Claim"},
-                {"loss_ref": "Claim No"},
-                {"loss_ref"},
-            )
+    def test_infopack_rule_mapping_accepts_duplicate_column_family(self):
+        catalog = [{"field_name": "gross", "default_source": "column"}]
+        mapping = _infopack_rule_mapping(
+            ["CLAIM AMOUNT", "CLAIM AMOUNT.1"],
+            catalog,
+            {"gross": "Gross"},
+        )
 
-        self.assertEqual(raised.exception.status_code, 422)
+        self.assertEqual(mapping, {"gross": "CLAIM AMOUNT"})
+
+    def test_raw_value_coalesces_duplicate_columns_per_row(self):
+        mapping = {
+            "gross": "CLAIM AMOUNT",
+            "surplus_outstanding": "SURPLUS",
+        }
+
+        self.assertEqual(
+            _raw_value(
+                {
+                    "CLAIM AMOUNT": "125",
+                    "CLAIM AMOUNT.1": None,
+                    "SURPLUS": "",
+                    "SURPLUS.1": "0",
+                },
+                mapping,
+                "gross",
+            ),
+            "125",
+        )
+        self.assertEqual(
+            _raw_value(
+                {
+                    "CLAIM AMOUNT": "125",
+                    "CLAIM AMOUNT.1": "300",
+                    "SURPLUS": "15",
+                    "SURPLUS.1": "0",
+                },
+                mapping,
+                "gross",
+            ),
+            "300",
+        )
+        self.assertEqual(
+            _raw_value(
+                {
+                    "SURPLUS": "",
+                    "SURPLUS.1": "0",
+                },
+                mapping,
+                "surplus_outstanding",
+            ),
+            "0",
+        )
+
+    def test_infopack_saved_rules_resolve_equivalent_source_headers(self):
+        rows = [
+            {
+                "mapping_version": 1,
+                "field_name": "gross",
+                "header_name": "Gross (100% Claim)",
+                "argument": {"sheet_names": ["Exhibit 3.2"]},
+            },
+            {
+                "mapping_version": 1,
+                "field_name": "surplus_outstanding",
+                "header_name": "Surplus Outstanding",
+                "argument": {"sheet_names": ["Exhibit 3.2"]},
+            },
+            {
+                "mapping_version": 1,
+                "field_name": "policy_comm_date",
+                "header_name": "Policy Commencement Date",
+                "argument": {"sheet_names": ["Exhibit 3.2"]},
+            },
+            {
+                "mapping_version": 1,
+                "field_name": "policy_expiry_date",
+                "header_name": "Policy Expiry Date",
+                "argument": {"sheet_names": ["Exhibit 3.2"]},
+            },
+        ]
+
+        class FakeResult:
+            def mappings(self):
+                return self
+
+            def __iter__(self):
+                return iter(rows)
+
+        class FakeDatabase:
+            def execute(self, *_args, **_kwargs):
+                return FakeResult()
+
+        version, mapping, rule_fields = _suggest_existing_mapping(
+            FakeDatabase(),
+            "ART001",
+            "INFOPACK",
+            "Exhibit 3.2",
+            ["CLAIM AMOUNT", "SURPLUS"],
+            [
+                {"field_name": "gross", "default_source": "column"},
+                {"field_name": "surplus_outstanding", "default_source": "column"},
+                {"field_name": "policy_comm_date", "default_source": "column"},
+                {"field_name": "policy_expiry_date", "default_source": "column"},
+            ],
+            "schedule.xlsx",
+        )
+
+        self.assertEqual(version, 1)
+        self.assertEqual(
+            mapping,
+            {"gross": "CLAIM AMOUNT", "surplus_outstanding": "SURPLUS"},
+        )
+        self.assertEqual(rule_fields, {"gross", "surplus_outstanding"})
+        complete, missing = _workflow_mapping_status(
+            {
+                "loss_ref": "Claim No",
+                "class_code": "COB",
+                "dol": "Date of Loss",
+                "gross": "CLAIM AMOUNT",
+                "surplus_outstanding": "SURPLUS",
+            },
+            "INFOPACK",
+            required_mapping_fields=rule_fields,
+        )
+        self.assertTrue(complete)
+        self.assertEqual(missing, [])
+
+    def test_infopack_mapping_rule_fields_respect_outstanding_alternatives(self):
+        missing = _missing_infopack_mapping_rule_fields(
+            {"qs_outstanding": "Quota Share"},
+            {"surplus_outstanding", "qs_outstanding"},
+        )
+
+        self.assertEqual(missing, set())
+
+    def test_unmapped_optional_infopack_rule_fields_do_not_block_upload(self):
+        self.assertEqual(
+            _missing_infopack_mapping_rule_fields(
+                {},
+                {"gross", "surplus_outstanding", "policy_number"},
+            ),
+            set(),
+        )
         _validate_infopack_mapping_rules(
             {
                 "loss_ref": "Claim No",
-                "class_code": "Class Code",
+                "class_code": "COB",
+                "dol": "Date of Loss",
             },
-            {"loss_ref": "Claim No"},
+            {"gross": "Gross Amount"},
+            {"gross"},
+        )
+
+    def test_new_infopack_source_mapping_is_reported_for_versioning(self):
+        self.assertEqual(
+            _validate_infopack_mapping_rules(
+                {"loss_ref": "CLAIM NO"},
+                {"loss_ref": "Claim No"},
+                {"loss_ref"},
+            ),
+            set(),
+        )
+        self.assertEqual(
+            _validate_infopack_mapping_rules(
+                {"loss_ref": "Unnamed: 3"},
+                {"loss_ref": "POLICY NO"},
+                {"loss_ref"},
+            ),
             {"loss_ref"},
         )
+        self.assertEqual(_validate_infopack_mapping_rules({}, {}, set()), set())
+
+    def test_infopack_upload_accepts_equivalent_headers_for_all_mapping_fields(self):
+        equivalent_headers = (
+            ("loss_ref", "Claim Reference No", "CLAIM NO."),
+            ("class_code", "Class Code", "COB"),
+            ("insured", "Insured Name", "Tertanggung"),
+            ("dol", "Date of Loss", "Loss Date"),
+            ("gross", "Gross (100% Claim)", "CLAIM AMOUNT.1"),
+            ("surplus_outstanding", "Surplus Outstanding", "SURPLUS.1"),
+            ("qs_outstanding", "QS Outstanding", "Quota Share"),
+            ("surplus_outstanding", "Surplus Outstanding", "SPL"),
+            ("qs_outstanding", "QS Outstanding", "Q/S"),
+            ("currency", "Currency", "CCY"),
+            ("policy_number", "Policy Number", "Policy No."),
+            ("policy_comm_date", "Policy Commencement Date", "Inception"),
+            ("policy_expiry_date", "Policy Expiry Date", "Expiry"),
+            ("tsi", "Total Sum Insured", "TSI"),
+        )
+        for field, configured, selected in equivalent_headers:
+            with self.subTest(field=field):
+                _validate_infopack_mapping_rules(
+                    {field: selected},
+                    {field: configured},
+                    {field},
+                )
+
+    def test_infopack_upload_accepts_field_equivalents_when_rule_header_is_unresolved(self):
+        _validate_infopack_mapping_rules(
+            {
+                "gross": "CLAIM AMOUNT",
+                "surplus_outstanding": "SURPLUS",
+                "policy_comm_date": "INCEPTION",
+                "policy_expiry_date": "EXPIRY",
+            },
+            {},
+            {
+                "gross",
+                "surplus_outstanding",
+                "policy_comm_date",
+                "policy_expiry_date",
+            },
+        )
+
+        self.assertEqual(
+            _validate_infopack_mapping_rules(
+                {"gross": "Premium"},
+                {},
+                {"gross"},
+            ),
+            {"gross"},
+        )
+
+    def test_infopack_upload_does_not_treat_premium_or_quota_share_as_equivalent(self):
+        for selected, configured in (
+            ("CLAIM AMOUNT", "Gross Premium"),
+            ("Quota Share", "Surplus Outstanding"),
+        ):
+            with self.subTest(selected=selected, configured=configured):
+                self.assertEqual(
+                    _validate_infopack_mapping_rules(
+                        {"gross": selected},
+                        {"gross": configured},
+                        {"gross"},
+                    ),
+                    {"gross"},
+                )
 
     def test_infopack_upload_uses_latest_mapping_version_as_a_snapshot(self):
         class FakeResult:
@@ -922,7 +1244,211 @@ class InfopackUploadValidationTests(unittest.TestCase):
 
         self.assertIsNone(version)
         self.assertEqual(mapping, {})
-        self.assertEqual(configured_fields, {"loss_ref"})
+        self.assertEqual(configured_fields, set())
+
+    def test_headerless_claim_reference_overrides_stale_policy_mapping(self):
+        headers = ["POLICY NO", "Unnamed: 1", "NAME INSURED", "OWN RETENTION"]
+        row = {
+            "POLICY NO": "POL-001",
+            "Unnamed: 1": "0102032100001",
+            "NAME INSURED": "Example Insured",
+            "OWN RETENTION": "1000",
+        }
+
+        mapping = _infopack_rule_mapping(
+            headers,
+            [
+                {"field_name": "loss_ref", "default_source": "column"},
+                {"field_name": "insured", "default_source": "column"},
+                {"field_name": "gross", "default_source": "column"},
+            ],
+            {"loss_ref": "POLICY NO"},
+            [{"data": row}],
+        )
+
+        self.assertEqual(_infer_headerless_loss_ref(headers, [row]), "Unnamed: 1")
+        self.assertEqual(mapping["loss_ref"], "Unnamed: 1")
+        normalized = _build_workflow_infopack_row(
+            None,
+            row,
+            {"loss_ref": "Unnamed: 1"},
+            {
+                "cedant_code": "ART001",
+                "reporting_month": 8,
+                "reporting_year": 2026,
+                "file_name": "claims.xlsx",
+                "sheet_name": "Exhibit 3.4",
+            },
+            13,
+        )
+        self.assertEqual(normalized["loss_ref"], "0102032100001")
+
+    def test_headerless_inference_requires_policy_and_insured_neighbors(self):
+        headers = ["POLICY NO", "Unnamed: 1", "AMOUNT"]
+        rows = [{"POLICY NO": "POL-001", "Unnamed: 1": "0102032100001", "AMOUNT": "100"}]
+
+        self.assertIsNone(_infer_headerless_loss_ref(headers, rows))
+
+    def test_partial_old_file_mapping_is_a_suggestion_not_a_rule(self):
+        row = {
+            "mapping_version": 4,
+            "field_name": "loss_ref",
+            "header_name": "POLICY NO",
+            "column_index": 3,
+            "argument": {
+                "source_tables": [
+                    {
+                        "file_name": "old-2025.xlsx",
+                        "sheet_name": "Exhibit 3.4",
+                    }
+                ]
+            },
+        }
+
+        class FakeResult:
+            def mappings(self):
+                return self
+
+            def __iter__(self):
+                return iter([row])
+
+        class FakeDatabase:
+            def execute(self, *_args, **_kwargs):
+                return FakeResult()
+
+        version, mapping, rule_fields = _suggest_existing_mapping(
+            FakeDatabase(),
+            "ART001",
+            "INFOPACK",
+            "Exhibit 3.4",
+            ["POLICY NO", "Unnamed: 1", "NAME INSURED"],
+            [{"field_name": "loss_ref", "default_source": "column"}],
+            "new-2026.xlsx",
+        )
+
+        self.assertEqual(version, 4)
+        self.assertEqual(mapping, {"loss_ref": "POLICY NO"})
+        self.assertEqual(rule_fields, set())
+
+    def test_saved_null_header_mapping_uses_its_column_index(self):
+        row = {
+            "mapping_version": 5,
+            "field_name": "loss_ref",
+            "header_name": None,
+            "column_index": 2,
+            "argument": {"sheet_names": ["Exhibit 3.4"]},
+        }
+
+        class FakeResult:
+            def mappings(self):
+                return self
+
+            def __iter__(self):
+                return iter([row])
+
+        class FakeDatabase:
+            def execute(self, *_args, **_kwargs):
+                return FakeResult()
+
+        version, mapping, rule_fields = _suggest_existing_mapping(
+            FakeDatabase(),
+            "ART001",
+            "INFOPACK",
+            "Exhibit 3.4",
+            ["POLICY NO", "Unnamed: 1", "NAME INSURED"],
+            [{"field_name": "loss_ref", "default_source": "column"}],
+            "new-2026.xlsx",
+        )
+
+        self.assertEqual(version, 5)
+        self.assertEqual(mapping, {"loss_ref": "Unnamed: 1"})
+        self.assertEqual(rule_fields, {"loss_ref"})
+
+    def test_table_headers_reconstruct_null_header_using_source_column_index(self):
+        class FakeResult:
+            def all(self):
+                return [("POLICY NO", 1), (None, 4), ("NAME INSURED", 5)]
+
+        class FakeDatabase:
+            def execute(self, query, *_args, **_kwargs):
+                self.query = str(query)
+                return FakeResult()
+
+        database = FakeDatabase()
+        self.assertEqual(
+            _table_headers(database, 123),
+            ["POLICY NO", "Unnamed: 3", "NAME INSURED"],
+        )
+        self.assertIn("source_column_index", database.query)
+        self.assertIn("ORDER BY source_column_index", database.query)
+
+    def test_headerless_loss_ref_mapping_persists_null_header_and_column_index(self):
+        class FakeResult:
+            def __init__(self, rows=(), scalar=None):
+                self.rows = rows
+                self.scalar_value = scalar
+
+            def mappings(self):
+                return self
+
+            def __iter__(self):
+                return iter(self.rows)
+
+            def all(self):
+                return self.rows
+
+            def scalar(self):
+                return self.scalar_value
+
+        class FakeDatabase:
+            def __init__(self):
+                self.mapping_inserts = None
+
+            def execute(self, query, parameters=None):
+                query_text = str(query)
+                if "SELECT original_header, source_column_index" in query_text:
+                    return FakeResult([("POLICY NO", 1), (None, 4)])
+                if "INSERT INTO public.webos_master_mapping_column_infopack" in query_text:
+                    self.mapping_inserts = parameters
+                return FakeResult()
+
+        database = FakeDatabase()
+        context = {
+            "dataset_type": "INFOPACK",
+            "cedant_code": "ART001",
+            "file_name": "Artarindo.xlsx",
+            "sheet_name": "Exhibit 3.4",
+            "uploaded_by": "tester",
+        }
+        with (
+            patch(
+                "app.routers.master._mapping_field_ids",
+                return_value={"loss_ref": 99},
+            ),
+            patch("app.routers.master._synchronize_mapping_table_identity"),
+        ):
+            version, created = _select_legacy_mapping_version(
+                database,
+                context,
+                123,
+                {"loss_ref": "Unnamed: 3"},
+                [{"field_name": "loss_ref", "default_source": "column"}],
+            )
+
+        self.assertEqual((version, created), (1, True))
+        self.assertEqual(database.mapping_inserts[0]["column_index"], 4)
+        self.assertIsNone(database.mapping_inserts[0]["header_name"])
+        self.assertEqual(
+            json.loads(database.mapping_inserts[0]["argument"]),
+            {
+                "source_tables": [
+                    {
+                        "file_name": "Artarindo.xlsx",
+                        "sheet_name": "Exhibit 3.4",
+                    }
+                ]
+            },
+        )
 
     def test_infopack_mapping_matches_download_copy_suffix_for_source_file(self):
         rows = [
@@ -1113,6 +1639,47 @@ class InfopackUploadValidationTests(unittest.TestCase):
         )
         self.assertEqual(comparison["summary"]["matched"], 1)
 
+    def test_inspection_retains_populated_blank_header_column(self):
+        workbook = Workbook()
+        worksheet = workbook.active
+        worksheet.title = "Claims"
+        worksheet.append(
+            ["POLICY NO", None, "NAME INSURED", "DOL", "GROSS", "STATUS", "COB"]
+        )
+        for index in range(10):
+            worksheet.append(
+                [
+                    f"POL-{index + 1}",
+                    f"010203210000{index + 1}",
+                    f"Example Insured {index + 1}",
+                    "2025-01-01",
+                    "100",
+                    "Open",
+                    "Property",
+                ]
+            )
+        data = BytesIO()
+        workbook.save(data)
+
+        inspection = excel_service.inspect_excel_workbook(data.getvalue())
+
+        self.assertEqual(
+            inspection["sheet_columns"]["Claims"],
+            [
+                "POLICY NO",
+                "Unnamed: 1",
+                "NAME INSURED",
+                "DOL",
+                "GROSS",
+                "STATUS",
+                "COB",
+            ],
+        )
+        self.assertEqual(
+            inspection["sheet_samples"]["Claims"]["Unnamed: 1"],
+            "0102032100001",
+        )
+
     def test_raw_ingestion_reuses_workbook_for_multiple_sheets(self):
         workbook = Workbook()
         first = workbook.active
@@ -1165,6 +1732,44 @@ class InfopackUploadValidationTests(unittest.TestCase):
 
         self.assertEqual(parsed["sheet_metadata"], {"cob": "ALL BUSINESS"})
         self.assertEqual(parsed["columns"], ["NO", "PLA", "D.O.L", "GROSS CLAIM", "SURPLUS"])
+
+    def test_raw_ingestion_uses_leaf_headers_from_merged_header_groups(self):
+        workbook = Workbook()
+        worksheet = workbook.active
+        worksheet.title = "Claims"
+        worksheet.merge_cells("A1:A3")
+        worksheet.merge_cells("B1:B3")
+        worksheet.merge_cells("C1:C3")
+        worksheet.merge_cells("D1:F1")
+        worksheet.merge_cells("D2:E2")
+        worksheet["A1"] = "Claim No"
+        worksheet["B1"] = "DOL"
+        worksheet["C1"] = "Gross"
+        worksheet["D1"] = "Distribution of Loss(es)"
+        worksheet["D2"] = "Treaty"
+        worksheet["D3"] = "Q/S"
+        worksheet["E3"] = "SPL"
+        worksheet["F3"] = "FAC"
+        worksheet.append(["CLM-001", "2025-01-02", 1000, 600, "-", "-"])
+        data = BytesIO()
+        workbook.save(data)
+
+        parsed = ingest_excel_raw(data.getvalue(), "Claims")
+        inspected = excel_service.inspect_excel_workbook(data.getvalue())
+
+        expected_headers = ["Claim No", "DOL", "Gross", "Q/S", "SPL", "FAC"]
+        self.assertEqual(parsed["columns"], expected_headers)
+        self.assertEqual(parsed["rows"][0]["excel_row"], 4)
+        self.assertEqual(parsed["rows"][0]["data"]["Q/S"], "600")
+        self.assertEqual(inspected["sheet_columns"]["Claims"], expected_headers)
+
+    def test_quota_share_and_surplus_acronyms_auto_map_from_leaf_headers(self):
+        headers = ["Q/S", "SPL"]
+
+        mapping = _auto_match_headers_for_sheet(headers, True, {})
+
+        self.assertEqual(mapping["qs_outstanding"], "Q/S")
+        self.assertEqual(mapping["surplus_outstanding"], "SPL")
 
     def test_raw_ingestion_preserves_values_beyond_preview_rows(self):
         workbook = Workbook()

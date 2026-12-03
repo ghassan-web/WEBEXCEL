@@ -8,10 +8,11 @@ import logging
 from typing import Optional
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, Query
 from fastapi.responses import StreamingResponse
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 from io import BytesIO
 
-from ..models import get_db, get_session_id, ComparisonJob, ComparisonResult
+from ..models import get_db, get_session_id, WEBOS_SCHEMA, ComparisonJob, ComparisonResult
 from ..services.excel_service import compare_excel, get_sheet_names, generate_report_excel
 
 router = APIRouter(prefix="/api/compare", tags=["compare"])
@@ -135,6 +136,20 @@ def list_jobs(
     db:         Session = Depends(get_db),
     session_id: str     = Depends(get_session_id),
 ):
+    try:
+        has_table = bool(
+            db.execute(
+                text(
+                    "SELECT EXISTS (SELECT 1 FROM information_schema.tables "
+                    "WHERE table_schema = :schema AND table_name = 'comparison_jobs')"
+                ),
+                {"schema": WEBOS_SCHEMA},
+            ).scalar()
+        )
+    except Exception:
+        has_table = False
+    if not has_table:
+        return {"total": 0, "jobs": []}
     q     = db.query(ComparisonJob).filter(ComparisonJob.session_id == session_id)
     total = q.count()
     jobs  = q.order_by(ComparisonJob.id.desc()).offset(skip).limit(limit).all()

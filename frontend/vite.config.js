@@ -8,7 +8,7 @@ export default defineConfig({
     proxy: {
       // Forward /api requests to FastAPI during development
       "/api": {
-        target: "http://localhost:8000",
+        target: "http://127.0.0.1:8000",
         changeOrigin: true,
       },
     },

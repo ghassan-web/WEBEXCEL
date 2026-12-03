@@ -5,8 +5,8 @@ import {
   XMarkIcon,
   ChevronDownIcon,
   QuestionMarkCircleIcon,
-  ClockIcon,
   AdjustmentsHorizontalIcon,
+  BookOpenIcon,
   UsersIcon,
 } from "@heroicons/react/24/outline";
 
@@ -246,10 +246,10 @@ export default function MainLayout({
 
                   <button
                     type="button"
-                    onClick={() => handleNavigate("history")}
+                    onClick={() => handleNavigate("registry")}
                     className="w-full flex items-center gap-2.5 px-4 py-2 text-xs text-[var(--color-ink-body)] hover:text-[var(--color-ink)] hover:bg-[var(--color-surface-sunken)] transition-colors text-left cursor-pointer"
                   >
-                    <ClockIcon className="w-4 h-4 text-[var(--color-ink-muted)]" />
+                    <BookOpenIcon className="w-4 h-4 text-[var(--color-ink-muted)]" />
                     <span>Activity Log</span>
                   </button>
 

@@ -3,7 +3,7 @@ from sqlalchemy import (
     Text, Enum, Numeric, Date
 )
 from sqlalchemy.sql import func
-from .database import Base
+from .database import Base, WEBOS_SCHEMA, WEBOS_TABLES
 
 
 # ─────────────────────────────────────────────────────────────
@@ -16,7 +16,7 @@ _PK_BIGINT = BigInteger().with_variant(Integer, "sqlite")
 class MasterOsCedant(Base):
     """Tabel utama OS Claim Cedant — master_os_cedant_web."""
     __tablename__ = "master_os_cedant_web"
-    __table_args__ = {"schema": "rekonsiliasi"}
+    __table_args__ = {"schema": WEBOS_SCHEMA}
 
     id          = Column(_PK_BIGINT, primary_key=True, autoincrement=True)
     cedant_code = Column(String(50),  nullable=True,  index=True)
@@ -42,7 +42,7 @@ class MasterOsCedant(Base):
 class MasterOsInfopack(Base):
     """Tabel utama Infopack — master_os_infopack_web."""
     __tablename__ = "master_os_infopack_web"
-    __table_args__ = {"schema": "rekonsiliasi"}
+    __table_args__ = {"schema": WEBOS_SCHEMA}
 
     id          = Column(_PK_BIGINT, primary_key=True, autoincrement=True)
     cedant_code = Column(String(50),  nullable=True, index=True)
@@ -170,7 +170,7 @@ class OsclnRow(Base):
 class ScannedSchema(Base):
     """Menyimpan seluruh header kolom hasil scan dari file Excel yang diupload."""
     __tablename__ = "master_scanned_schemas"
-    __table_args__ = {"schema": "rekonsiliasi"}
+    __table_args__ = {"schema": WEBOS_SCHEMA}
 
     id               = Column(Integer, primary_key=True, autoincrement=True)
     job_id           = Column(Integer, nullable=True, index=True)
@@ -193,8 +193,8 @@ class ScannedSchema(Base):
 
 class MasterRawRow(Base):
     """Menyimpan seluruh kolom asli per baris dari file Excel agar semua kolom tetap bisa di-GET."""
-    __tablename__ = "master_raw_rows"
-    __table_args__ = {"schema": "rekonsiliasi"}
+    __tablename__ = WEBOS_TABLES["raw_rows"]
+    __table_args__ = {"schema": WEBOS_SCHEMA}
 
     id                = Column(_PK_BIGINT, primary_key=True, autoincrement=True)
     job_id            = Column(Integer, nullable=True, index=True)

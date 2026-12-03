@@ -10,7 +10,7 @@
 const BASE_URL =
   import.meta.env.VITE_API_BASE_RU_CLAIMS_URL?.trim() ||
   import.meta.env.VITE_API_URL?.trim() ||
-  "http://localhost:8000";
+  "http://127.0.0.1:8000";
 
 // ─── Session ID helpers ───────────────────────────────────────────────────────
 
@@ -280,8 +280,8 @@ export async function listUploadJobs(skip = 0, limit = 20) {
   return handleResponse(res);
 }
 
-/** GET /api/master/library */
-export async function getLibrary(tipeData, { skip = 0, limit = 50 } = {}) {
+/** Ambil riwayat file Activity Log melalui route kompatibilitas backend. */
+export async function getActivityLogFiles(tipeData, { skip = 0, limit = 50 } = {}) {
   const params = new URLSearchParams({ skip, limit });
   if (tipeData) params.append("tipe_data", tipeData);
   const res = await fetch(
@@ -291,8 +291,8 @@ export async function getLibrary(tipeData, { skip = 0, limit = 50 } = {}) {
   return handleResponse(res);
 }
 
-/** GET /api/master/header-library — setiap header, termasuk pengulangan per file/sheet. */
-export async function getHeaderLibrary(
+/** Ambil header Activity Log, termasuk header berulang per file/sheet. */
+export async function getActivityLogHeaders(
   tipeData,
   { cedant, search, skip = 0, limit = 50 } = {},
 ) {
@@ -307,24 +307,12 @@ export async function getHeaderLibrary(
   return handleResponse(res);
 }
 
-/** DELETE /api/master/library/:jobId */
-export async function deleteLibraryEntry(jobId) {
+/** Hapus file upload dari riwayat Activity Log. */
+export async function deleteActivityLogFile(jobId) {
   const res = await fetch(
     `${BASE_URL}/api/master/library/${jobId}`,
     { method: "DELETE", headers: sessionHeaders() },
   );
-  return handleResponse(res);
-}
-
-/**
- * DELETE /api/master/library  (bulk) — body: { job_ids: [1,2,3] }
- */
-export async function deleteLibraryEntries(jobIds) {
-  const res = await fetch(`${BASE_URL}/api/master/library`, {
-    method: "DELETE",
-    headers: sessionHeaders({ "Content-Type": "application/json" }),
-    body: JSON.stringify({ job_ids: jobIds }),
-  });
   return handleResponse(res);
 }
 

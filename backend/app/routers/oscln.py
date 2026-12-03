@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 
 from ..models import (
     get_db, get_fsi_db, get_session_id,
-    FSI_DB_SCHEMA, FSI_OSCLN_TABLE,
+    FSI_DB_SCHEMA, FSI_OSCLN_TABLE, RESULT_SCHEMA, WEBOS_SCHEMA,
     MasterOsCedant, MasterOsInfopack,
     ComparisonJob, ComparisonResult,
     OsclnSnapshot, OsclnRow,
@@ -33,6 +33,23 @@ logger = logging.getLogger(__name__)
 MAX_FILE_SIZE = 15 * 1024 * 1024  # 15 MB
 
 
+def _oscln_table_exists(db: Session, table_name: str, schema: str = WEBOS_SCHEMA) -> bool:
+    try:
+        return bool(
+            db.execute(
+                text(
+                    "SELECT EXISTS ("
+                    "SELECT 1 FROM information_schema.tables "
+                    "WHERE table_schema = :schema AND table_name = :table_name"
+                    ")"
+                ),
+                {"schema": schema, "table_name": table_name},
+            ).scalar()
+        )
+    except Exception:
+        return False
+
+
 # ─────────────────────────────────────────────
 # GET /api/oscln/snapshots
 # ─────────────────────────────────────────────
@@ -43,6 +60,8 @@ def list_snapshots(
     db:         Session = Depends(get_db),
     session_id: str     = Depends(get_session_id),
 ):
+    if not _oscln_table_exists(db, "oscln_snapshots"):
+        return {"total": 0, "snapshots": []}
     q     = db.query(OsclnSnapshot).filter(OsclnSnapshot.session_id == session_id)
     total = q.count()
     snaps = q.order_by(OsclnSnapshot.id.desc()).offset(skip).limit(limit).all()
@@ -510,33 +529,35 @@ def _list_hasil_rekonsiliasi_tables(db: Session) -> list[dict]:
         text(
             "SELECT table_name "
             "FROM information_schema.tables "
-            "WHERE table_schema = 'hasil_rekonsiliasi' "
+            "WHERE table_schema = :result_schema "
             "AND table_type = 'BASE TABLE' "
+            "AND ("
+            "table_name LIKE 'webos\\_claim\\_cedant\\_%' ESCAPE '\\' "
+            "OR table_name LIKE 'webos\\_claim\\_infopack\\_%' ESCAPE '\\'"
+            ") "
             "ORDER BY table_name"
-        )
+        ),
+        {"result_schema": RESULT_SCHEMA},
     ).scalars().all()
 
     preparer = db.get_bind().dialect.identifier_preparer
     tables = []
     for tname in table_names:
-        cols = _list_table_columns(db, "hasil_rekonsiliasi", tname)
+        cols = _list_table_columns(db, RESULT_SCHEMA, tname)
         col_names = {c["name"] for c in cols}
-        if tname.startswith("os_claim_infopack_"):
+        if tname.startswith("webos_claim_infopack_"):
             dataset_type = "Infopack"
-            label = tname.removeprefix("os_claim_infopack_").replace("_", " ").upper()
-        elif tname.startswith("os_infopack_"):
-            dataset_type = "Infopack"
-            label = tname.removeprefix("os_infopack_").replace("_", " ").upper()
-        elif tname.startswith("os_claim_cedant_"):
+            label = tname.removeprefix("webos_claim_infopack_").replace("_", " ").upper()
+        elif tname.startswith("webos_claim_cedant_"):
             dataset_type = "OS Cedant"
-            label = tname.removeprefix("os_claim_cedant_").replace("_", " ").upper()
+            label = tname.removeprefix("webos_claim_cedant_").replace("_", " ").upper()
         else:
             dataset_type = "OS Cedant"
             label = tname.replace("_", " ").upper()
 
         periods = []
         total_rows = 0
-        quoted = f"{preparer.quote_schema('hasil_rekonsiliasi')}.{preparer.quote(tname)}"
+        quoted = f"{preparer.quote_schema(RESULT_SCHEMA)}.{preparer.quote(tname)}"
         try:
             total_rows = db.execute(text(f"SELECT COUNT(*) FROM {quoted}")).scalar() or 0
             if {"reporting_month", "reporting_year"} <= col_names:
@@ -553,7 +574,7 @@ def _list_hasil_rekonsiliasi_tables(db: Session) -> list[dict]:
                     for r in period_rows
                 ]
         except SQLAlchemyError:
-            logger.warning("Failed reading stats for hasil_rekonsiliasi.%s", tname)
+            logger.warning("Failed reading stats for %s.%s", RESULT_SCHEMA, tname)
 
         tables.append(
             {
@@ -647,14 +668,19 @@ def _execute_custom_matching(
         for row in db.execute(
             text(
                 "SELECT table_name FROM information_schema.tables "
-                "WHERE table_schema = 'hasil_rekonsiliasi' AND table_type = 'BASE TABLE'"
-            )
+                "WHERE table_schema = :result_schema AND table_type = 'BASE TABLE' "
+                "AND ("
+                "table_name LIKE 'webos\\_claim\\_cedant\\_%' ESCAPE '\\' "
+                "OR table_name LIKE 'webos\\_claim\\_infopack\\_%' ESCAPE '\\'"
+                ")"
+            ),
+            {"result_schema": RESULT_SCHEMA},
         ).all()
     }
     if result_table not in available_tables:
         raise HTTPException(
             status_code=404,
-            detail=f"Tabel hasil_rekonsiliasi.{result_table} tidak ditemukan.",
+            detail=f"Tabel {RESULT_SCHEMA}.{result_table} tidak ditemukan.",
         )
 
     fsi_cols = _list_table_columns(fsi_db, FSI_DB_SCHEMA, FSI_OSCLN_TABLE)
@@ -665,7 +691,7 @@ def _execute_custom_matching(
             detail=f"Tabel {FSI_DB_SCHEMA}.{FSI_OSCLN_TABLE} tidak ditemukan di fsi_db.",
         )
 
-    ext_cols = _list_table_columns(db, "hasil_rekonsiliasi", result_table)
+    ext_cols = _list_table_columns(db, RESULT_SCHEMA, result_table)
     ext_col_names = {c["name"] for c in ext_cols}
 
     raw_pairs = payload.get("match_pairs") or []
@@ -745,10 +771,10 @@ def _execute_custom_matching(
             detail=f"Gagal membaca data {FSI_DB_SCHEMA}.{FSI_OSCLN_TABLE}: {exc}",
         ) from exc
 
-    # ── 2. Baca data Cedant / Infopack dari hasil_rekonsiliasi.<result_table> ──
+    # ── 2. Baca data Cedant / Infopack dari RESULT_SCHEMA.<result_table> ──
     ext_preparer = db.get_bind().dialect.identifier_preparer
     quoted_ext = (
-        f"{ext_preparer.quote_schema('hasil_rekonsiliasi')}."
+        f"{ext_preparer.quote_schema(RESULT_SCHEMA)}."
         f"{ext_preparer.quote(result_table)}"
     )
     ext_where = []
@@ -974,6 +1000,11 @@ def save_custom_matching(
     fsi_db: Optional[Session] = Depends(get_fsi_db),
     session_id: str = Depends(get_session_id),
 ):
+    if not _oscln_table_exists(db, "comparison_jobs") or not _oscln_table_exists(db, "comparison_results"):
+        raise HTTPException(
+            status_code=422,
+            detail="Tabel comparison_jobs / comparison_results belum tersedia pada database ini.",
+        )
     outcome = _execute_custom_matching(db, fsi_db, payload, preview_limit=None)
     s = outcome["summary"]
     all_rows = outcome["all_rows"] or []
@@ -990,7 +1021,7 @@ def save_custom_matching(
         tipe_data=f"{s['pov']}|{s['result_table']}",
         primary_key_col=pair_desc[:100],
         file_a_name=f"{FSI_DB_SCHEMA}.{FSI_OSCLN_TABLE}",
-        file_b_name=f"hasil_rekonsiliasi.{s['result_table']}",
+        file_b_name=f"{RESULT_SCHEMA}.{s['result_table']}",
         sheet_a=s["pov_label"],
         sheet_b=s["result_table"],
         status="done",
@@ -1055,9 +1086,11 @@ def list_custom_matching_history(
     db: Session = Depends(get_db),
     session_id: str = Depends(get_session_id),
 ):
+    if not _oscln_table_exists(db, "comparison_jobs"):
+        return {"total": 0, "items": []}
     q = db.query(ComparisonJob).filter(
         ComparisonJob.session_id == session_id,
-        ComparisonJob.file_b_name.like("hasil_rekonsiliasi.%"),
+        ComparisonJob.file_b_name.like(f"{RESULT_SCHEMA}.%"),
     )
     if pov and pov in POV_CONFIG:
         q = q.filter(ComparisonJob.tipe_data.like(f"{pov}|%"))

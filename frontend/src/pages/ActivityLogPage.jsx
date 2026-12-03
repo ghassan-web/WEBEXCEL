@@ -1,12 +1,11 @@
 import { useState, useEffect, useCallback } from "react";
 import {
-  getHeaderLibrary,
-  getLibrary,
+  getActivityLogHeaders,
+  getActivityLogFiles,
   getMasterUploadTableMapping,
   confirmMasterUploadMapping,
   skipMasterUploadSheet,
-  deleteLibraryEntry,
-  deleteLibraryEntries,
+  deleteActivityLogFile,
   getMasterData,
 } from "../services/api";
 import { Badge, Button, Card, MetricTile, PageHeader } from "../components/ui";
@@ -26,6 +25,24 @@ import {
 
 const PAGE_SIZE = 20;
 const HEADER_PAGE_SIZE = 50;
+
+const excelColumnLabel = (zeroBasedIndex) => {
+  let index = zeroBasedIndex + 1;
+  let label = "";
+  while (index > 0) {
+    const remainder = (index - 1) % 26;
+    label = String.fromCharCode(65 + remainder) + label;
+    index = Math.floor((index - 1) / 26);
+  }
+  return label;
+};
+
+const sourceHeaderLabel = (candidate) => {
+  if (!candidate.header.startsWith("Unnamed:")) return candidate.header;
+  const columnIndex = candidate.column_index
+    ?? Number(candidate.header.match(/^Unnamed:\s*(\d+)/i)?.[1]) + 1;
+  return `NULL · kolom ${excelColumnLabel(columnIndex - 1)}`;
+};
 
 const STATUS_STYLE = {
   done:       "bg-[var(--color-valid-soft)] text-[var(--color-valid)] border border-[var(--color-valid)]/25",
@@ -124,7 +141,7 @@ function ReviewUploadModal({
 
           {selectedSheet && (
             <div className="bg-[var(--color-warning-soft)] border border-[var(--color-warning)]/25 rounded-[var(--radius-control)] px-3 py-2 text-xs text-[var(--color-ink-body)]">
-              Sheet <strong>{selectedSheet.sheet_name}</strong> belum selesai. Petakan field wajib atau tandai sheet tidak dipakai.
+              Sheet <strong>{selectedSheet.sheet_name}</strong> belum selesai. Petakan field yang tersedia atau tandai sheet tidak dipakai.
             </div>
           )}
 
@@ -178,7 +195,7 @@ function ReviewUploadModal({
                               value={candidate.header}
                               disabled={unavailable}
                             >
-                              {candidate.header}{unavailable ? " (Sudah dipakai)" : ""}
+                              {sourceHeaderLabel(candidate)}{unavailable ? " (Sudah dipakai)" : ""}
                             </option>
                           );
                         })}
@@ -242,7 +259,7 @@ function ConfirmModal({ file, onConfirm, onCancel, loading }) {
             <TrashIcon className="h-4 w-4 text-red-600" />
           </div>
           <div>
-            <p className="font-bold text-gray-800 text-sm">Hapus dari Library?</p>
+            <p className="font-bold text-gray-800 text-sm">Hapus file ini?</p>
             <p className="text-xs text-gray-500 mt-1 leading-relaxed">
               File <strong className="text-gray-700">{file?.file_name}</strong> dan semua{" "}
               <strong>{file?.rows_appended?.toLocaleString("id-ID")}</strong> baris data-nya
@@ -283,7 +300,7 @@ function HeaderLibraryView({ activeTab }) {
     setLoading(true);
     setError(null);
     try {
-      const result = await getHeaderLibrary(activeTab, {
+      const result = await getActivityLogHeaders(activeTab, {
         cedant: cedant || undefined,
         search: search || undefined,
         skip: page * HEADER_PAGE_SIZE,
@@ -374,7 +391,7 @@ function HeaderLibraryView({ activeTab }) {
               <th className="px-4 py-2.5 text-left text-[11px] font-semibold text-[var(--color-ink-muted)] uppercase tracking-wider">File</th>
               <th className="px-4 py-2.5 text-left text-[11px] font-semibold text-[var(--color-ink-muted)] uppercase tracking-wider whitespace-nowrap">Batch / Table ID</th>
               <th className="px-4 py-2.5 text-left text-[11px] font-semibold text-[var(--color-ink-muted)] uppercase tracking-wider">Sheet</th>
-              <th className="px-4 py-2.5 text-right text-[11px] font-semibold text-[var(--color-ink-muted)] uppercase tracking-wider">Index</th>
+              <th className="px-4 py-2.5 text-right text-[11px] font-semibold text-[var(--color-ink-muted)] uppercase tracking-wider whitespace-nowrap">Index Kanonis / Asli</th>
               <th className="px-4 py-2.5 text-left text-[11px] font-semibold text-[var(--color-ink-muted)] uppercase tracking-wider">Original Header</th>
               <th className="px-4 py-2.5 text-left text-[11px] font-semibold text-[var(--color-ink-muted)] uppercase tracking-wider">Mapping Version</th>
               <th className="px-4 py-2.5 text-left text-[11px] font-semibold text-[var(--color-ink-muted)] uppercase tracking-wider whitespace-nowrap">Waktu Upload</th>
@@ -410,9 +427,11 @@ function HeaderLibraryView({ activeTab }) {
                   {header.batch_id} / {header.table_id}
                 </td>
                 <td className="px-4 py-2.5 text-[var(--color-ink-muted)] whitespace-nowrap">{header.sheet_name}</td>
-                <td className="px-4 py-2.5 text-right font-mono text-[var(--color-ink-muted)]">{header.column_index}</td>
+                <td className="px-4 py-2.5 text-right font-mono text-[var(--color-ink-muted)] whitespace-nowrap">
+                  {header.column_index} / {header.source_column_index}
+                </td>
                 <td className="px-4 py-2.5 font-mono font-semibold text-[var(--color-ink)] whitespace-nowrap">
-                  {header.original_header}
+                  {header.original_header ?? "NULL"}
                 </td>
                 <td className="px-4 py-2.5 text-[var(--color-ink-muted)]">
                   {header.mapping_version
@@ -479,7 +498,7 @@ function BulkConfirmModal({ count, files, onConfirm, onCancel, loading }) {
             <TrashIcon className="h-4 w-4 text-red-600" />
           </div>
           <div>
-            <p className="font-bold text-gray-800 text-sm">Hapus {count} file dari Library?</p>
+            <p className="font-bold text-gray-800 text-sm">Hapus {count} file?</p>
             <p className="text-xs text-gray-500 mt-1 leading-relaxed">
               <strong className="text-gray-700">{count} file</strong> beserta semua baris
               datanya akan dihapus permanen dari Master.
@@ -518,7 +537,7 @@ function BulkConfirmModal({ count, files, onConfirm, onCancel, loading }) {
 /* ══════════════════════════════════════════════
    MAIN PAGE
 ══════════════════════════════════════════════ */
-export default function LibraryPage({ initialTab }) {
+export default function ActivityLogPage({ initialTab }) {
   const [libraryView, setLibraryView] = useState("headers");
   const [activeTab,   setActiveTab]   = useState(initialTab === "infopack" ? "Infopack" : "OS Cedant");
   const [files,       setFiles]       = useState([]);
@@ -546,7 +565,7 @@ export default function LibraryPage({ initialTab }) {
     setError(null);
     try {
       const [libRes, masterRes] = await Promise.all([
-        getLibrary(activeTab, { skip: page * PAGE_SIZE, limit: PAGE_SIZE }),
+        getActivityLogFiles(activeTab, { skip: page * PAGE_SIZE, limit: PAGE_SIZE }),
         getMasterData(activeTab, { skip: 0, limit: 1 }),
       ]);
       setFiles(libRes.files || []);
@@ -573,7 +592,7 @@ export default function LibraryPage({ initialTab }) {
     if (!confirmFile) return;
     setDeleting(true);
     try {
-      await deleteLibraryEntry(confirmFile.id);
+      await deleteActivityLogFile(confirmFile.id);
       setConfirmFile(null);
       showToast(`File "${confirmFile.file_name}" berhasil dihapus.`);
       load();
@@ -677,8 +696,8 @@ export default function LibraryPage({ initialTab }) {
   return (
     <div className="mx-auto w-full max-w-[1600px] px-4 sm:px-6 py-6 space-y-5 font-sans text-[var(--color-ink)] saas-page-enter">
       <PageHeader
-        title="File & Header Library"
-        description="Kelola riwayat berkas Excel yang telah masuk ke Master Data dan katalog header hasil pemindaian per cedant."
+        title="Activity Log"
+        description="Telusuri riwayat file upload ke Master Data dan header hasil pemindaian per cedant."
         actions={
           libraryView === "files" ? (
             <Button
@@ -851,7 +870,7 @@ export default function LibraryPage({ initialTab }) {
                       <td colSpan={9} className="text-center py-16">
                         <div className="flex flex-col items-center gap-2 text-[var(--color-ink-muted)]">
                           <BookOpenIcon className="h-10 w-10 text-[var(--color-ink-faint)]" />
-                          <p className="font-semibold text-[var(--color-ink)]">Library kosong</p>
+                          <p className="font-semibold text-[var(--color-ink)]">Belum ada file upload</p>
                           <p className="text-xs">Upload file terlebih dahulu dari halaman Upload Data.</p>
                         </div>
                       </td>
@@ -919,7 +938,7 @@ export default function LibraryPage({ initialTab }) {
                             type="button"
                             onClick={() => setConfirmFile(f)}
                             className="text-[var(--color-ink-muted)] hover:text-[var(--color-danger)] transition-colors p-0.5 cursor-pointer"
-                            title="Hapus dari Library"
+                            title="Hapus file dari riwayat"
                             aria-label={`Hapus ${f.file_name}`}
                           >
                             <TrashIcon className="h-4 w-4" />
@@ -963,9 +982,9 @@ export default function LibraryPage({ initialTab }) {
           <div className="bg-[var(--color-brand-soft)] border border-[var(--color-brand-line)] rounded-[var(--radius-surface)] px-5 py-3.5 flex items-center gap-3 text-xs text-[var(--color-ink-body)]">
             <TableCellsIcon className="h-4 w-4 text-[var(--color-brand)] shrink-0" />
             <span>
-              Library menampilkan riwayat per-file upload. Untuk melihat semua baris data yang tersimpan, buka halaman{" "}
+              Activity Log menampilkan riwayat per-file upload. Untuk melihat semua baris data yang tersimpan, buka halaman{" "}
               <strong className="text-[var(--color-brand)]">Master Data</strong> di sidebar.
-              Menghapus file dari Library juga menghapus baris datanya dari Master.
+              Menghapus file dari riwayat juga menghapus baris datanya dari Master.
             </span>
           </div>
         </>

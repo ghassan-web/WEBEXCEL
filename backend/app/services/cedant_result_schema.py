@@ -4,6 +4,8 @@ from fastapi import HTTPException
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from ..models.database import RESULT_SCHEMA, WEBOS_SCHEMA, WEBOS_TABLES, webos_table
+
 
 RESULT_METADATA_COLUMNS = {
     "id",
@@ -39,17 +41,17 @@ FIELD_SQL_TYPES = {
     "int": ("INTEGER", {"int4"}),
 }
 REQUIRED_FOREIGN_KEYS = {
-    ("cedant_code", "rekonsiliasi", "master_oscedant_code", "cedant_code"),
-    ("upload_table_id", "rekonsiliasi", "upload_table", "table_id"),
+    ("cedant_code", WEBOS_SCHEMA, WEBOS_TABLES["oscedant_code"], "cedant_code"),
+    ("upload_table_id", WEBOS_SCHEMA, WEBOS_TABLES["upload_table"], "table_id"),
 }
 
 
 def result_table_name(short_name: str, dataset_type: str = "OS CEDANT") -> str:
     slug = re.sub(r"[^a-z0-9]+", "_", (short_name or "").lower()).strip("_")
     prefix = (
-        "os_claim_infopack"
+        "webos_claim_infopack"
         if dataset_type.strip().upper() in {"INFOPACK", "INFO_PACK", "INFO-PACK"}
-        else "os_claim_cedant"
+        else "webos_claim_cedant"
     )
     name = f"{prefix}_{slug}"
     if not slug or len(name) > 63:
@@ -62,13 +64,182 @@ def result_table_name(short_name: str, dataset_type: str = "OS CEDANT") -> str:
 
 def infopack_result_table_name(short_name: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "_", (short_name or "").lower()).strip("_")
-    name = f"os_infopack_{slug}"
+    name = f"webos_claim_infopack_{slug}"
     if not slug or len(name) > 63:
         raise HTTPException(
             status_code=422,
             detail=f"Nama cedant '{short_name}' tidak dapat digunakan untuk nama tabel hasil Infopack.",
         )
     return name
+
+
+def _truncate_pg_identifier(name: str, max_bytes: int = 63) -> str:
+    encoded = name.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return name
+    trimmed = encoded[:max_bytes]
+    while trimmed:
+        try:
+            return trimmed.decode("utf-8").rstrip()
+        except UnicodeDecodeError:
+            trimmed = trimmed[:-1]
+    return name[:max_bytes]
+
+
+def normalize_result_column_name(
+    header: str,
+    *,
+    used_names: set[str] | None = None,
+    existing_by_casefold: dict[str, str] | None = None,
+) -> str:
+    """Normalisasi header dari header_library menjadi nama kolom PostgreSQL yang aman."""
+    cleaned = " ".join(str(header or "").split())
+    if not cleaned:
+        return ""
+    metadata_cf = {name.casefold() for name in RESULT_METADATA_COLUMNS}
+    used_cf = {name.casefold() for name in (used_names or set())}
+
+    if existing_by_casefold and cleaned.casefold() in existing_by_casefold:
+        existing_name = existing_by_casefold[cleaned.casefold()]
+        if existing_name.casefold() not in metadata_cf and existing_name.casefold() not in used_cf:
+            return existing_name
+
+    candidate = cleaned
+    if candidate.casefold() in metadata_cf:
+        candidate = f"{candidate}_src"
+    candidate = _truncate_pg_identifier(candidate, 63)
+    if candidate.casefold() in metadata_cf:
+        candidate = _truncate_pg_identifier(f"{candidate}_src", 63)
+
+    if candidate.casefold() not in used_cf:
+        return candidate
+
+    suffix = 2
+    while True:
+        suffix_str = f"_{suffix}"
+        base = _truncate_pg_identifier(candidate, 63 - len(suffix_str.encode("utf-8")))
+        numbered = f"{base}{suffix_str}"
+        if numbered.casefold() not in used_cf and numbered.casefold() not in metadata_cf:
+            return numbered
+        suffix += 1
+
+
+def load_header_library_columns(
+    db: Session,
+    *,
+    cedant_code: str,
+    table_id: int,
+    dataset_type: str = "OS CEDANT",
+) -> list[dict]:
+    """Memuat seluruh header dari header_library untuk cedant dan dataset terkait."""
+    normalized_dataset_type = (
+        "INFOPACK"
+        if str(dataset_type).strip().upper() in {"INFOPACK", "INFO_PACK", "INFO-PACK"}
+        else "OS CEDANT"
+    )
+    rows = db.execute(
+        text(
+            "SELECT hl.table_id, hl.column_index, hl.source_column_index, "
+            "hl.original_header "
+            f"FROM {webos_table('header_library')} hl "
+            f"JOIN {webos_table('upload_table')} ut ON ut.table_id = hl.table_id "
+            f"JOIN {webos_table('upload_batch')} ub ON ub.batch_id = ut.batch_id "
+            "WHERE COALESCE(NULLIF(BTRIM(hl.cedant_code), ''), ub.cedant_code) = :cedant_code "
+            "AND UPPER(COALESCE(NULLIF(BTRIM(hl.dataset_type), ''), ub.dataset_type)) = :dataset_type "
+            "AND (hl.table_id = :table_id OR ut.status IN ('ready', 'processed')) "
+            "AND hl.original_header IS NOT NULL "
+            "AND BTRIM(hl.original_header) <> '' "
+            "ORDER BY hl.column_index ASC, hl.table_id ASC, "
+            "hl.source_column_index ASC, hl.header_id ASC"
+        ),
+        {
+            "cedant_code": cedant_code,
+            "dataset_type": normalized_dataset_type,
+            "table_id": table_id,
+        },
+    ).all()
+    entries: list[dict] = []
+    for row in rows:
+        if isinstance(row, dict):
+            row_table_id = row.get("table_id")
+            col_index = row.get("column_index")
+            source_col_index = row.get("source_column_index")
+            orig_header = row.get("original_header")
+        else:
+            row_table_id, col_index, source_col_index, orig_header = (
+                row[0],
+                row[1],
+                row[2],
+                row[3],
+            )
+        if orig_header is None or not str(orig_header).strip():
+            continue
+        entries.append(
+            {
+                "table_id": int(row_table_id),
+                "column_index": int(col_index) if col_index is not None else None,
+                "source_column_index": (
+                    int(source_col_index) if source_col_index is not None else None
+                ),
+                "original_header": str(orig_header),
+            }
+        )
+    return entries
+
+
+def resolve_library_result_columns(
+    *,
+    library_entries: list[dict],
+    table_id: int,
+    mapped_result_columns: set[str],
+    existing_columns: dict[str, dict] | None = None,
+    has_class_code_mapping: bool = False,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """
+    Memetakan header dari header_library menjadi kolom hasil (1 tabel 1 cedant).
+
+    Returns:
+      - all_library_columns: {pg_column: original_header} untuk seluruh header cedant (termasuk upload sebelumnya).
+      - current_sheet_columns: {pg_column: original_header} khusus sheet `table_id` saat ini.
+    """
+    mapped_cf = {col.casefold() for col in mapped_result_columns}
+    existing_by_cf = {
+        col.casefold(): col
+        for col in (existing_columns or {})
+        if col.casefold() not in {name.casefold() for name in RESULT_METADATA_COLUMNS}
+    }
+
+    all_library_columns: dict[str, str] = {}
+    current_sheet_columns: dict[str, str] = {}
+    used_per_table: dict[int, set[str]] = {}
+    global_by_cf: dict[str, str] = dict(existing_by_cf)
+
+    for entry in library_entries:
+        orig_header = entry["original_header"]
+        cleaned = " ".join(orig_header.split())
+        if not cleaned:
+            continue
+        if cleaned.casefold() in mapped_cf:
+            continue
+        if has_class_code_mapping and cleaned.casefold() in {"class_code", "class code"}:
+            continue
+
+        entry_table_id = entry["table_id"]
+        used_in_sheet = used_per_table.setdefault(entry_table_id, set(mapped_result_columns))
+        pg_col = normalize_result_column_name(
+            cleaned,
+            used_names=used_in_sheet,
+            existing_by_casefold=global_by_cf,
+        )
+        if not pg_col or pg_col.casefold() in mapped_cf:
+            continue
+        used_in_sheet.add(pg_col)
+        global_by_cf.setdefault(pg_col.casefold(), pg_col)
+        all_library_columns.setdefault(pg_col, orig_header)
+        if entry_table_id == table_id:
+            current_sheet_columns[pg_col] = orig_header
+
+    return all_library_columns, current_sheet_columns
 
 
 def result_column_name(
@@ -94,7 +265,7 @@ def sql_type_for_field(data_type: str) -> tuple[str, set[str]]:
 
 def _quoted_table(db: Session, table_name: str) -> str:
     preparer = db.get_bind().dialect.identifier_preparer
-    return f"{preparer.quote_schema('hasil_rekonsiliasi')}.{preparer.quote(table_name)}"
+    return f"{preparer.quote_schema(RESULT_SCHEMA)}.{preparer.quote(table_name)}"
 
 
 def _table_columns(db: Session, table_name: str) -> dict[str, dict]:
@@ -102,9 +273,9 @@ def _table_columns(db: Session, table_name: str) -> dict[str, dict]:
         text(
             "SELECT column_name, udt_name, is_nullable, is_identity, column_default "
             "FROM information_schema.columns "
-            "WHERE table_schema = 'hasil_rekonsiliasi' AND table_name = :table_name"
+            "WHERE table_schema = :result_schema AND table_name = :table_name"
         ),
-        {"table_name": table_name},
+        {"result_schema": RESULT_SCHEMA, "table_name": table_name},
     ).mappings()
     return {row["column_name"]: dict(row) for row in rows}
 
@@ -121,10 +292,10 @@ def resolve_result_columns(
     """Keep each cedant's first mapped header as the result column for that field."""
     normalized_dataset_type = str(dataset_type).strip().upper()
     if normalized_dataset_type in {"INFOPACK", "INFO_PACK", "INFO-PACK"}:
-        mapping_table = "master_mapping_column_infopack"
+        mapping_table = webos_table("mapping_infopack")
         normalized_dataset_type = "INFOPACK"
     else:
-        mapping_table = "master_mapping_column"
+        mapping_table = webos_table("mapping_cedant")
         normalized_dataset_type = "OS CEDANT"
 
     source_fields: dict[str, list[str]] = {}
@@ -156,17 +327,17 @@ def resolve_result_columns(
     table_exists = db.execute(
         text(
             "SELECT EXISTS (SELECT 1 FROM information_schema.tables "
-            "WHERE table_schema = 'hasil_rekonsiliasi' AND table_name = :table_name)"
+            "WHERE table_schema = :result_schema AND table_name = :table_name)"
         ),
-        {"table_name": table_name},
+        {"result_schema": RESULT_SCHEMA, "table_name": table_name},
     ).scalar_one()
     existing_columns = _table_columns(db, table_name) if table_exists else {}
 
     history = db.execute(
         text(
             "SELECT f.field_name, m.header_name "
-            f"FROM rekonsiliasi.{mapping_table} m "
-            "JOIN rekonsiliasi.master_field f ON f.field_id = m.field_id "
+            f"FROM {mapping_table} m "
+            f"JOIN {webos_table('master_field')} f ON f.field_id = m.field_id "
             "WHERE m.cedant_code = :cedant_code "
             "AND UPPER(BTRIM(f.dataset_type)) = :dataset_type "
             "AND f.default_source = 'column' "
@@ -225,19 +396,6 @@ def resolve_result_columns(
                 status_code=422,
                 detail=f"Header hasil '{result_header}' tidak dapat digunakan.",
             )
-        if (
-            table_exists
-            and result_header not in existing_columns
-            and normalized_dataset_type != "INFOPACK"
-        ):
-            raise HTTPException(
-                status_code=422,
-                detail=(
-                    f"Kolom hasil pertama '{result_header}' untuk field "
-                    f"'{canonical_field}' belum tersedia di "
-                    f"hasil_rekonsiliasi.{table_name}; tidak dibuat kolom baru."
-                ),
-            )
         previous_field = destination_fields.get(result_header)
         if previous_field and previous_field != canonical_field:
             raise HTTPException(
@@ -262,10 +420,10 @@ def _has_unique_upload_row(db: Session, table_name: str) -> bool:
             "ON tc.constraint_schema = kcu.constraint_schema "
             "AND tc.table_name = kcu.table_name "
             "AND tc.constraint_name = kcu.constraint_name "
-            "WHERE tc.table_schema = 'hasil_rekonsiliasi' "
+            "WHERE tc.table_schema = :result_schema "
             "AND tc.table_name = :table_name AND tc.constraint_type = 'UNIQUE'"
         ),
-        {"table_name": table_name},
+        {"result_schema": RESULT_SCHEMA, "table_name": table_name},
     ).mappings()
     by_name: dict[str, set[str]] = {}
     for row in rows:
@@ -295,10 +453,10 @@ def _foreign_keys(db: Session, table_name: str) -> set[tuple[str, str, str, str]
             "JOIN pg_attribute target_column ON target_column.attrelid = target_table.oid "
             "AND target_column.attnum = target_key.attnum "
             "WHERE constraint_row.contype = 'f' "
-            "AND source_schema.nspname = 'hasil_rekonsiliasi' "
+            "AND source_schema.nspname = :result_schema "
             "AND source_table.relname = :table_name"
         ),
-        {"table_name": table_name},
+        {"result_schema": RESULT_SCHEMA, "table_name": table_name},
     )
     return {tuple(row) for row in rows}
 
@@ -313,10 +471,10 @@ def _create_table(
     constraints = [
         f"CONSTRAINT {quote(f'fk_{table_name[:40]}_cedant')} "
         "FOREIGN KEY (cedant_code) "
-        "REFERENCES rekonsiliasi.master_oscedant_code (cedant_code)",
+        f"REFERENCES {webos_table('oscedant_code')} (cedant_code)",
         f"CONSTRAINT {quote(f'fk_{table_name[:40]}_upload')} "
         "FOREIGN KEY (upload_table_id) "
-        "REFERENCES rekonsiliasi.upload_table (table_id)",
+        f"REFERENCES {webos_table('upload_table')} (table_id)",
         f"CONSTRAINT {quote(f'uq_{table_name[:44]}_upload_row')} "
         "UNIQUE (upload_table_id, excel_row_number)",
     ]
@@ -355,17 +513,20 @@ def ensure_result_table(
     mapping: dict[str, str],
     catalog: list[dict],
     dataset_type: str = "OS CEDANT",
+    library_columns: dict[str, str] | None = None,
+    column_order: list[str] | None = None,
 ) -> None:
     schema_exists = db.execute(
         text(
             "SELECT EXISTS (SELECT 1 FROM information_schema.schemata "
-            "WHERE schema_name = 'hasil_rekonsiliasi')"
-        )
+            "WHERE schema_name = :result_schema)"
+        ),
+        {"result_schema": RESULT_SCHEMA},
     ).scalar_one()
     if not schema_exists:
         raise HTTPException(
             status_code=422,
-            detail="Schema hasil_rekonsiliasi tidak tersedia untuk tabel hasil cedant.",
+            detail=f"Schema {RESULT_SCHEMA} tidak tersedia untuk tabel hasil cedant.",
         )
 
     fields = {
@@ -382,12 +543,12 @@ def ensure_result_table(
                 "data_type": "text",
             },
         )
-    source_columns = {}
+    mapped_source_columns = {}
     for raw_field, header in mapping.items():
         if not header or raw_field == "class_code":
             continue
         field_name = raw_field
-        if table_name.startswith("os_claim_cedant_"):
+        if table_name.startswith(("webos_claim_cedant_", "os_claim_cedant_")):
             field_name = {
                 "doc_no": "loss_ref",
                 "title": "insured",
@@ -407,16 +568,47 @@ def ensure_result_table(
                 detail=f"Header sumber '{result_header}' tidak dapat dipakai sebagai kolom hasil.",
             )
         sql_type, compatible_types = sql_type_for_field(field["data_type"])
-        existing = source_columns.get(result_header)
+        existing = mapped_source_columns.get(result_header)
         if existing and existing["sql_type"] != sql_type:
             raise HTTPException(
                 status_code=422,
                 detail=f"Kolom hasil '{result_header}' dipetakan ke tipe data yang berbeda.",
             )
-        source_columns[result_header] = {
+        mapped_source_columns[result_header] = {
             "sql_type": sql_type,
             "compatible_types": compatible_types,
+            "from_library_only": False,
         }
+
+    library_source_columns = {}
+    mapped_cf = {name.casefold() for name in mapped_source_columns}
+    for pg_col in (library_columns or {}):
+        if pg_col.casefold() in mapped_cf:
+            continue
+        if len(pg_col.encode("utf-8")) > 63 or pg_col.casefold() in {
+            name.casefold() for name in RESULT_METADATA_COLUMNS
+        }:
+            continue
+        library_source_columns[pg_col] = {
+            "sql_type": "TEXT",
+            "compatible_types": {"text", "varchar"},
+            "from_library_only": True,
+        }
+
+    source_columns = {}
+    if column_order:
+        by_cf = {
+            **{k.casefold(): (k, v) for k, v in library_source_columns.items()},
+            **{k.casefold(): (k, v) for k, v in mapped_source_columns.items()},
+        }
+        for ordered_name in column_order:
+            item = by_cf.get(ordered_name.casefold())
+            if item and item[0] not in source_columns:
+                source_columns[item[0]] = item[1]
+    for k, v in mapped_source_columns.items():
+        source_columns.setdefault(k, v)
+    for k, v in library_source_columns.items():
+        source_columns.setdefault(k, v)
 
     if not source_columns:
         return
@@ -424,9 +616,9 @@ def ensure_result_table(
     table_exists = db.execute(
         text(
             "SELECT EXISTS (SELECT 1 FROM information_schema.tables "
-            "WHERE table_schema = 'hasil_rekonsiliasi' AND table_name = :table_name)"
+            "WHERE table_schema = :result_schema AND table_name = :table_name)"
         ),
-        {"table_name": table_name},
+        {"result_schema": RESULT_SCHEMA, "table_name": table_name},
     ).scalar_one()
     if not table_exists:
         _create_table(db, table_name, source_columns)
@@ -437,7 +629,7 @@ def ensure_result_table(
         raise HTTPException(
             status_code=422,
             detail=(
-                f"hasil_rekonsiliasi.{table_name} tidak memiliki metadata wajib: "
+                f"{RESULT_SCHEMA}.{table_name} tidak memiliki metadata wajib (kemungkinan tabel sudah dipakai modul lain): "
                 + ", ".join(sorted(missing_metadata))
             ),
         )
@@ -445,13 +637,13 @@ def ensure_result_table(
         if columns[name]["udt_name"] != expected_udt:
             raise HTTPException(
                 status_code=422,
-                detail=f"Jenis metadata hasil {table_name}.{name} tidak cocok.",
+                detail=f"Jenis metadata hasil {RESULT_SCHEMA}.{table_name}.{name} tidak cocok.",
             )
     required_non_null = RESULT_METADATA_COLUMNS - {"class_code"}
     if any(columns[name]["is_nullable"] != "NO" for name in required_non_null):
         raise HTTPException(
             status_code=422,
-            detail=f"Metadata wajib hasil_rekonsiliasi.{table_name} harus NOT NULL.",
+            detail=f"Metadata wajib {RESULT_SCHEMA}.{table_name} harus NOT NULL.",
         )
     if (
         columns["id"]["is_identity"] != "YES"
@@ -459,7 +651,25 @@ def ensure_result_table(
     ) or not columns["created_at"]["column_default"]:
         raise HTTPException(
             status_code=422,
-            detail=f"ID/timestamp default hasil_rekonsiliasi.{table_name} tidak tersedia.",
+            detail=f"ID/timestamp default {RESULT_SCHEMA}.{table_name} tidak tersedia.",
+        )
+
+    if not _has_unique_upload_row(db, table_name):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"{RESULT_SCHEMA}.{table_name} belum memiliki unique "
+                "(upload_table_id, excel_row_number); tidak dapat dipakai sebagai tabel hasil WebOS."
+            ),
+        )
+    missing_fks = REQUIRED_FOREIGN_KEYS - _foreign_keys(db, table_name)
+    if missing_fks:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"{RESULT_SCHEMA}.{table_name} belum memiliki foreign key provenance WebOS; "
+                "tidak dapat dipakai sebagai tabel hasil WebOS."
+            ),
         )
 
     for header, details in source_columns.items():
@@ -472,26 +682,11 @@ def ensure_result_table(
                     f"{details['sql_type']}"
                 )
             )
-        elif column["udt_name"] not in details["compatible_types"]:
+        elif (
+            column["udt_name"] not in details["compatible_types"]
+            and not details.get("from_library_only")
+        ):
             raise HTTPException(
                 status_code=422,
-                detail=f"Jenis kolom hasil {table_name}.{header} tidak cocok.",
+                detail=f"Jenis kolom hasil {RESULT_SCHEMA}.{table_name}.{header} tidak cocok.",
             )
-
-    if not _has_unique_upload_row(db, table_name):
-        raise HTTPException(
-            status_code=422,
-            detail=(
-                f"hasil_rekonsiliasi.{table_name} belum memiliki unique "
-                "(upload_table_id, excel_row_number); jalankan skrip provisioning."
-            ),
-        )
-    missing_fks = REQUIRED_FOREIGN_KEYS - _foreign_keys(db, table_name)
-    if missing_fks:
-        raise HTTPException(
-            status_code=422,
-            detail=(
-                f"hasil_rekonsiliasi.{table_name} belum memiliki foreign key provenance; "
-                "jalankan skrip provisioning."
-            ),
-        )

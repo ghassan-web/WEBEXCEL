@@ -123,7 +123,7 @@ const INFOPACK_TARGET_SEARCH_COLUMNS = [
   {
     dbField: "class_code",
     label: "Class Code (COB)",
-    required: false,
+    required: true,
     sqlType: "VARCHAR(50)",
     patterns: [
       /^class[\s_-]*code$/i,
@@ -155,7 +155,7 @@ const INFOPACK_TARGET_SEARCH_COLUMNS = [
   {
     dbField: "gross",
     label: "Gross (100% Claim)",
-    required: true,
+    required: false,
     sqlType: "NUMERIC",
     patterns: [/gross/i, /incurred|bruto/i, /(?:claim|loss)\s*(?:amount|value)/i, /100\s*%\s*(?:claim|loss)/i],
   },
@@ -163,7 +163,6 @@ const INFOPACK_TARGET_SEARCH_COLUMNS = [
     dbField: "surplus_outstanding",
     label: "Surplus Outstanding",
     required: false,
-    requiredAnyGroup: "infopack_outstanding",
     sqlType: "NUMERIC",
     patterns: [/sur\s*plus/i],
   },
@@ -171,7 +170,6 @@ const INFOPACK_TARGET_SEARCH_COLUMNS = [
     dbField: "qs_outstanding",
     label: "QS Outstanding",
     required: false,
-    requiredAnyGroup: "infopack_outstanding",
     sqlType: "NUMERIC",
     patterns: [/\b(?:qs|qts)\b/i, /quota[\s_-]*share/i],
   },
@@ -230,17 +228,31 @@ function matchExcelColumnsToTargets(excelColumns = [], activeProfile = null, tar
     }
 
     /* 2. Cek berdasarkan regex patterns */
-    for (const pat of target.patterns || []) {
-      const found = excelColumns.find((c) => !usedCols.has(c) && pat.test(String(c).trim()));
-      if (found) {
-        matchedMap[target.dbField] = found;
-        usedCols.add(found);
-        break;
-      }
+    const candidates = excelColumns.filter(
+      (column) =>
+        !usedCols.has(column) &&
+        (target.patterns || []).some((pattern) =>
+          pattern.test(String(column).trim())
+        )
+    );
+    if (candidates.length === 1) {
+      matchedMap[target.dbField] = candidates[0];
+      usedCols.add(candidates[0]);
     }
   });
 
   return matchedMap;
+}
+
+function excelColumnLabel(index) {
+  let columnNumber = index + 1;
+  let label = "";
+  while (columnNumber > 0) {
+    const remainder = (columnNumber - 1) % 26;
+    label = String.fromCharCode(65 + remainder) + label;
+    columnNumber = Math.floor((columnNumber - 1) / 26);
+  }
+  return label;
 }
 
 function keepMappingsPresentInHeaders(mapping, headers, targets = null) {
@@ -366,28 +378,16 @@ export default function ComparePage({ onNavigate }) {
 
   const isInfopack = activeTab === "infopack";
   const tipeData = isInfopack ? "Infopack" : "OS Cedant";
-  const mappingRuleFields =
-    inspectData?.mapping_rule_fields_by_sheet?.[selectedSheet] || [];
   const targetSearchColumns = isInfopack
     ? inspectData?.target_schema?.length
       ? inspectData.target_schema.map((field) => ({
           ...field,
-          required:
-            field.dbField === "class_code"
-              ? mappingRuleFields.includes("class_code")
-              : field.required,
           patterns:
             INFOPACK_TARGET_SEARCH_COLUMNS.find(
               (target) => target.dbField === field.dbField
             )?.patterns || [],
         }))
-      : INFOPACK_TARGET_SEARCH_COLUMNS.map((field) => ({
-          ...field,
-          required:
-            field.dbField === "class_code"
-              ? mappingRuleFields.includes("class_code")
-              : field.required,
-        }))
+      : INFOPACK_TARGET_SEARCH_COLUMNS
     : TARGET_SEARCH_COLUMNS;
   /* ── Unique Insurance Company List ── */
   const allProfilesForTab = useMemo(
@@ -658,12 +658,7 @@ export default function ComparePage({ onNavigate }) {
   const missingRequiredTargets = targetSearchColumns.filter(
     (target) => target.required && !mapping?.[target.dbField]
   );
-  const hasInfopackOutstandingMapping = Boolean(
-    mapping?.surplus_outstanding || mapping?.qs_outstanding
-  );
-  const missingRequiredCount =
-    missingRequiredTargets.length +
-    (isInfopack && !hasInfopackOutstandingMapping ? 1 : 0);
+  const missingRequiredCount = missingRequiredTargets.length;
 
   /* ── Eksekusi Simpan ke Master Database (Step 2 -> Step 3) ── */
   const executeUpload = async ({ skipSelected = false, passwordOverride = null } = {}) => {
@@ -1625,16 +1620,7 @@ export default function ComparePage({ onNavigate }) {
                     .map((target, idx) => {
                       const mappedColumn = mapping?.[target.dbField] || "";
                       const isMatched = Boolean(mappedColumn);
-                      const requiredGroupSatisfied = target.requiredAnyGroup
-                        ? targetSearchColumns.some(
-                            (candidate) =>
-                              candidate.requiredAnyGroup === target.requiredAnyGroup &&
-                              Boolean(mapping?.[candidate.dbField])
-                          )
-                        : false;
-                      const needsMapping =
-                        target.required ||
-                        (target.requiredAnyGroup && !requiredGroupSatisfied);
+                      const needsMapping = target.required;
 
                       const rowClass = isMatched
                         ? "bg-[var(--color-valid-soft)]/55 hover:bg-[var(--color-valid-soft)] border-l-4 border-l-[var(--color-valid)]"
@@ -1656,11 +1642,7 @@ export default function ComparePage({ onNavigate }) {
                               {target.dbField === "doc_no" ? "loss_ref" : target.dbField}
                               {target.required
                                 ? " · Wajib"
-                                : target.requiredAnyGroup
-                                  ? requiredGroupSatisfied
-                                    ? " · Alternatif (terpenuhi)"
-                                    : " · Wajib: salah satu"
-                                  : " · Opsional"}
+                                : " · Opsional"}
                             </span>
                           </td>
 
@@ -1677,9 +1659,11 @@ export default function ComparePage({ onNavigate }) {
                               }`}
                             >
                               <option value="">— Pilih kolom Excel —</option>
-                              {scannedColumns.map((column) => (
+                              {scannedColumns.map((column, columnIndex) => (
                                 <option key={column} value={column}>
-                                  {column}
+                                  {column.startsWith("Unnamed:")
+                                    ? "NULL"
+                                    : column} · kolom {excelColumnLabel(columnIndex)}
                                 </option>
                               ))}
                             </select>
@@ -1739,7 +1723,7 @@ export default function ComparePage({ onNavigate }) {
               {missingRequiredCount > 0 && (
                 <p className="text-xs font-semibold text-rose-600" role="status">
                   {isInfopack
-                    ? "Sheet ini belum lengkap: wajib petakan Loss Ref, DOL, Gross, dan minimal salah satu Surplus Outstanding / QS Outstanding. Class Code mengikuti Mapping Rules; tanpa kolom/rule yang cocok, field ini opsional."
+                    ? "Field Infopack boleh berbeda antar file; petakan field yang tersedia."
                     : "Sheet ini belum lengkap. Sheet lain yang cocok tetap diproses; sheet yang perlu mapping masuk Perlu Ditinjau."}
                 </p>
               )}
@@ -1895,9 +1879,9 @@ export default function ComparePage({ onNavigate }) {
               )}
               <Button
                 variant="secondary"
-                onClick={() => onNavigate?.("library_os")}
+                onClick={() => onNavigate?.("registry")}
               >
-                Buka Library
+                Buka Activity Log
               </Button>
               <Button
                 variant={uploadResult.pending_sheets?.length > 0 ? "secondary" : "primary"}

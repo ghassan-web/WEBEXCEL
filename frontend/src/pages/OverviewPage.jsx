@@ -10,7 +10,6 @@ import {
   ExclamationTriangleIcon,
   ArrowTrendingUpIcon,
   FolderOpenIcon,
-  ChevronRightIcon,
   QuestionMarkCircleIcon,
   ArrowPathIcon,
   CalendarDaysIcon,
@@ -263,16 +262,6 @@ export default function OverviewPage({ onNavigate }) {
         <Card
           title="Jobs Terbaru"
           description="Aktivitas pencocokan & upload terbaru"
-          actions={
-            <button
-              type="button"
-              onClick={() => onNavigate("history")}
-              className="inline-flex items-center gap-0.5 text-xs font-semibold text-[var(--color-brand)] hover:text-[var(--color-brand-hover)] cursor-pointer"
-            >
-              <span>Semua</span>
-              <ChevronRightIcon className="w-3.5 h-3.5" />
-            </button>
-          }
           className="lg:col-span-2"
         >
           {loading ? (

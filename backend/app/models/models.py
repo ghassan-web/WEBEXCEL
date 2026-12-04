@@ -3,7 +3,7 @@ from sqlalchemy import (
     Text, Enum, Numeric, Date
 )
 from sqlalchemy.sql import func
-from .database import Base, WEBOS_SCHEMA, WEBOS_TABLES
+from .database import Base, WEBOS_SCHEMA
 
 
 # ─────────────────────────────────────────────────────────────
@@ -189,23 +189,3 @@ class ScannedSchema(Base):
     total_columns    = Column(Integer, nullable=True)
     total_rows       = Column(Integer, nullable=True)
     created_at       = Column(DateTime(timezone=True), server_default=func.now())
-
-
-class MasterRawRow(Base):
-    """Menyimpan seluruh kolom asli per baris dari file Excel agar semua kolom tetap bisa di-GET."""
-    __tablename__ = WEBOS_TABLES["raw_rows"]
-    __table_args__ = {"schema": WEBOS_SCHEMA}
-
-    id                = Column(_PK_BIGINT, primary_key=True, autoincrement=True)
-    job_id            = Column(Integer, nullable=True, index=True)
-    session_id        = Column(String(36), nullable=True, index=True)
-    target_table      = Column(String(50), nullable=False, index=True)
-    cedant_code       = Column(String(50), nullable=True, index=True)
-    primary_key_value = Column(String(500), nullable=True, index=True)
-    month             = Column(Integer, nullable=True)
-    year              = Column(Integer, nullable=True)
-    file_name         = Column(Text, nullable=True)
-    sheet_name        = Column(Text, nullable=True)
-    full_row_data     = Column(Text, nullable=False, comment="JSON dict seluruh kolom asli dari baris Excel")
-    created_at        = Column(DateTime(timezone=True), server_default=func.now())
-

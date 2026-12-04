@@ -16,7 +16,9 @@ from collections import defaultdict
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from io import BytesIO
-from typing import Optional
+from itertools import islice
+from numbers import Number
+from typing import Iterator, Optional
 
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
@@ -27,7 +29,7 @@ from ..models import (
     get_db, get_session_id,
     RESULT_SCHEMA, WEBOS_SCHEMA, WEBOS_TABLES, webos_table,
     UploadJob, MasterOsCedant, MasterOsInfopack,
-    ScannedSchema, MasterRawRow,
+    ScannedSchema,
 )
 from ..services.excel_service import (
     ingest_excel, ingest_excel_raw, iter_ingest_excel_raw_sheets,
@@ -50,6 +52,8 @@ router = APIRouter(prefix="/api/master", tags=["master"])
 logger = logging.getLogger(__name__)
 
 MAX_FILE_SIZE = 50 * 1024 * 1024  # 50 MB
+# Six bind parameters per cell keeps each bulk statement within PostgreSQL limits.
+RAW_CELL_INSERT_BATCH_SIZE = 1000
 
 CEDANT_TABLE   = "master_os_cedant_web"
 INFOPACK_TABLE = "master_os_infopack_web"
@@ -437,47 +441,43 @@ def _canonical_field_name(value: str) -> str:
     }.get(normalized, normalized)
 
 
-def _applied_mapping_object(value) -> dict:
-    """Membaca mapping tersimpan dan mengembalikan objek mapping tanpa metadata workflow."""
-    if isinstance(value, str):
-        try:
-            value = json.loads(value)
-        except json.JSONDecodeError as exc:
-            raise HTTPException(
-                status_code=500,
-                detail="Mapping tersimpan pada riwayat upload tidak valid.",
-            ) from exc
-    if not isinstance(value, dict):
-        return {}
-    mapping = value.get("mapping")
-    return mapping if isinstance(mapping, dict) else value
-
-
 def _load_confirmed_upload_mapping(
     db: Session,
     cedant_code: str,
     dataset_type: str,
     sheet_name: str,
+    table_id: Optional[int] = None,
 ) -> tuple[Optional[int], dict]:
-    """Mengambil mapping terakhir yang berhasil dikonfirmasi untuk cedant, dataset, dan sheet."""
+    """Mengambil mapping terakhir yang dikonfirmasi dari kolom SQL normal."""
+    mapping_table = _mapping_table_for_dataset(dataset_type)
+    table_filter = "AND t.table_id = :table_id " if table_id is not None else ""
+    params = {
+        "cedant_code": cedant_code,
+        "dataset_type": dataset_type.upper(),
+        "sheet_name": sheet_name,
+    }
+    if table_id is not None:
+        params["table_id"] = table_id
     try:
         rows = db.execute(
             text(
-                "SELECT t.mapping_version, t.applied_mapping "
+                "SELECT t.table_id, t.mapping_version, f.field_name, "
+                "m.header_name, m.column_index "
                 f"FROM {webos_table('upload_table')} t "
                 f"JOIN {webos_table('upload_batch')} b ON b.batch_id = t.batch_id "
+                f"JOIN {mapping_table} m ON m.mapping_version = t.mapping_version "
+                "AND m.cedant_code = b.cedant_code "
+                f"JOIN {webos_table('master_field')} f ON f.field_id = m.field_id "
                 "WHERE b.cedant_code = :cedant_code "
                 "AND UPPER(BTRIM(b.dataset_type)) = :dataset_type "
                 "AND t.sheet_name = :sheet_name "
                 "AND t.status = 'ready' AND t.mapping_version IS NOT NULL "
+                "AND UPPER(BTRIM(f.dataset_type)) = :dataset_type "
+                f"{table_filter}"
                 "ORDER BY t.mapping_version DESC, t.confirmed_at DESC NULLS LAST, "
                 "t.table_id DESC"
             ),
-            {
-                "cedant_code": cedant_code,
-                "dataset_type": dataset_type.upper(),
-                "sheet_name": sheet_name,
-            },
+            params,
         ).mappings().all()
     except Exception as exc:
         logger.exception("Could not load confirmed upload mapping for cedant=%s", cedant_code)
@@ -485,10 +485,26 @@ def _load_confirmed_upload_mapping(
             status_code=500,
             detail=f"Gagal membaca mapping dari riwayat upload cedant {cedant_code}.",
         ) from exc
+    header_cache: dict[int, list[str]] = {}
+    mappings_by_version: dict[int, dict[str, str]] = {}
     for row in rows:
-        mapping = _applied_mapping_object(row.get("applied_mapping"))
-        if mapping:
-            return int(row["mapping_version"]), mapping
+        version = int(row["mapping_version"])
+        header_name = row.get("header_name")
+        if not header_name and row.get("column_index") is not None:
+            table_id = int(row["table_id"])
+            if table_id not in header_cache:
+                header_cache[table_id] = _table_headers(db, table_id)
+            headers = header_cache[table_id]
+            column_index = int(row["column_index"])
+            if 0 < column_index <= len(headers):
+                header_name = headers[column_index - 1]
+        if header_name:
+            mappings_by_version.setdefault(version, {})[
+                str(row["field_name"])
+            ] = str(header_name)
+    if mappings_by_version:
+        version = max(mappings_by_version)
+        return version, mappings_by_version[version]
     return None, {}
 
 
@@ -612,12 +628,6 @@ def _infopack_header_matches_field(field: str, header: str) -> bool:
     )
 
 
-def _normalize_mapping_source_file_name(file_name: str) -> str:
-    """Menormalkan nama file untuk pencocokan scope mapping, termasuk suffix salinan file."""
-    normalized_name = _normalize_mapping_value(_detect_file_name(file_name))
-    return re.sub(r"\s*\(\d+\)(?=\.[^.]+$)", "", normalized_name)
-
-
 def _match_infopack_mapping_header(
     configured_header: str,
     headers: list[str],
@@ -672,77 +682,6 @@ def _match_infopack_field_header(
         if _infopack_headers_are_equivalent(field_name, configured_header, header)
     ]
     return semantic_matches[0] if len(semantic_matches) == 1 else None
-
-
-def _mapping_argument_sheet_names(argument: dict) -> list[str]:
-    """Mengambil daftar nama sheet dari metadata scope mapping tersimpan."""
-    sheet_names = argument.get("sheet_names") or []
-    if isinstance(sheet_names, str):
-        sheet_names = [sheet_names]
-    if sheet_names:
-        return [str(name).strip() for name in sheet_names if str(name).strip()]
-
-    source_tables = argument.get("source_tables") or []
-    if not isinstance(source_tables, list):
-        raise HTTPException(
-            status_code=500,
-            detail="Daftar source_tables pada mapping tersimpan tidak valid.",
-        )
-    return list(
-        dict.fromkeys(
-            str(source.get("sheet_name") or "").strip()
-            for source in source_tables
-            if isinstance(source, dict) and str(source.get("sheet_name") or "").strip()
-        )
-    )
-
-
-def _mapping_source_match_score(
-    argument: dict,
-    sheet_name: str,
-    file_name: Optional[str] = None,
-) -> int:
-    """Memberi skor kecocokan rule terhadap sheet dan nama file sumber upload."""
-    source_tables = argument.get("source_tables") or []
-    if source_tables:
-        if not isinstance(source_tables, list):
-            raise HTTPException(
-                status_code=500,
-                detail="Daftar source_tables pada mapping tersimpan tidak valid.",
-            )
-        matching_sources = [
-            source
-            for source in source_tables
-            if isinstance(source, dict)
-            and (
-                not source.get("sheet_name")
-                or _normalize_mapping_value(str(source["sheet_name"]))
-                == _normalize_mapping_value(sheet_name)
-            )
-        ]
-        if not matching_sources:
-            return 0
-        if file_name:
-            requested_file = _normalize_mapping_source_file_name(file_name)
-            if any(
-                source.get("file_name")
-                and _normalize_mapping_source_file_name(
-                    str(source["file_name"])
-                ) == requested_file
-                for source in matching_sources
-            ):
-                return 2
-        return 1
-
-    sheet_names = argument.get("sheet_names") or []
-    if isinstance(sheet_names, str):
-        sheet_names = [sheet_names]
-    if sheet_names and not any(
-        _normalize_mapping_value(name) == _normalize_mapping_value(sheet_name)
-        for name in sheet_names
-    ):
-        return 0
-    return 1
 
 
 def _is_unnamed_header(header: Optional[str]) -> bool:
@@ -900,8 +839,8 @@ def _load_column_mapping(
     Returns dict: { field_name: excel_column_name }
     Misal: { "doc_no": "DocNo", "dol": "DOL", "outstanding": "Amount_Net_OS" }
 
-    InfoPack reads saved rules by source context regardless of is_active.
-    OS Cedant continues to use active rules only.
+    Rules are shared by cedant and dataset because the WEBOS mapping tables
+    do not contain a sheet or file scope column.
     """
     if not cedant_code:
         return {}
@@ -912,7 +851,7 @@ def _load_column_mapping(
     try:
         rows = db.execute(
             text(
-                "SELECT m.header_name AS excel_name, f.field_name, m.argument, "
+                "SELECT m.header_name AS excel_name, f.field_name, "
                 "m.mapping_version "
                 f"FROM {mapping_table} m "
                 f"JOIN {webos_table('master_field')} f ON f.field_id = m.field_id "
@@ -941,23 +880,6 @@ def _load_column_mapping(
             field_name = _canonical_field_name(row.get("field_name") or "")
             if not excel_name or not field_name:
                 continue
-            argument = row.get("argument") or {}
-            if isinstance(argument, str):
-                argument = json.loads(argument)
-            if not isinstance(argument, dict):
-                raise HTTPException(
-                    status_code=500,
-                    detail=f"Argument mapping untuk cedant {cedant_code} tidak valid.",
-                )
-            sheet_names = argument.get("sheet_names") or []
-            if isinstance(sheet_names, str):
-                sheet_names = [sheet_names]
-            if sheet_names and sheet_name and not any(
-                _normalize_mapping_value(str(sheet))
-                == _normalize_mapping_value(sheet_name)
-                for sheet in sheet_names
-            ):
-                continue
             by_version.setdefault(int(row["mapping_version"]), {}).setdefault(
                 field_name, excel_name
             )
@@ -970,54 +892,16 @@ def _load_column_mapping(
 
     else:
         by_version: dict[int, dict[str, str]] = {}
-        version_scores: dict[int, int] = {}
-        source_scoped_versions: set[int] = set()
         for row in rows:
             excel_name = row.get("excel_name") or ""
             field_name = _mapping_key(row.get("field_name") or "")
             if not excel_name or not field_name:
                 continue
 
-            argument = row.get("argument") or {}
-            if isinstance(argument, str):
-                argument = json.loads(argument)
-            if not isinstance(argument, dict):
-                raise HTTPException(
-                    status_code=500,
-                    detail=f"Argument mapping untuk cedant {cedant_code} tidak valid.",
-                )
-            match_score = _mapping_source_match_score(
-                argument,
-                sheet_name,
-                file_name,
-            )
-            if not match_score:
-                continue
             version = int(row["mapping_version"])
             by_version.setdefault(version, {}).setdefault(field_name, excel_name)
-            if argument.get("source_tables"):
-                source_scoped_versions.add(version)
-            version_scores[version] = max(
-                match_score,
-                version_scores.get(version, match_score),
-            )
         if by_version:
-            exact_versions = [
-                version
-                for version in by_version
-                if version_scores[version] == 2
-            ]
-            source_scoped_candidates = [
-                version
-                for version in source_scoped_versions
-                if version in by_version
-            ]
-            if exact_versions:
-                active_mapping = by_version[max(exact_versions)]
-            elif len(source_scoped_candidates) == 1:
-                active_mapping = by_version[source_scoped_candidates[0]]
-            elif not source_scoped_candidates:
-                active_mapping = by_version[max(by_version)]
+            active_mapping = by_version[max(by_version)]
 
     _, stored_mapping = _load_confirmed_upload_mapping(
         db,
@@ -1040,8 +924,8 @@ def _load_column_mapping(
 
 
 def _build_os_mapping_profiles(rows: list[dict]) -> list[dict]:
-    """Menyusun baris Mapping Rules OS Cedant menjadi profil terbaru per cedant dan sheet."""
-    os_profile_rows = defaultdict(dict)
+    """Menyusun profil Mapping Rules OS Cedant per cedant dan versi."""
+    profiles = {}
     for row in rows:
         if str(row.get("dataset_type") or "").strip().upper() != "OS CEDANT":
             continue
@@ -1050,65 +934,32 @@ def _build_os_mapping_profiles(rows: list[dict]) -> list[dict]:
         if not field_name or not excel_name:
             continue
 
-        argument = row.get("argument") or {}
-        if isinstance(argument, str):
-            try:
-                argument = json.loads(argument)
-            except json.JSONDecodeError:
-                argument = {}
-        if not isinstance(argument, dict):
-            argument = {}
-
-        sheet_names = argument.get("sheet_names") or []
-        if isinstance(sheet_names, str):
-            sheet_names = [sheet_names]
-        scopes = [str(sheet).strip() for sheet in sheet_names if str(sheet).strip()] or [""]
         cedant_code = str(row.get("cedant_code") or "").strip()
         cedant_name = str(row.get("cedant_name") or cedant_code or "—").strip()
         version = int(row.get("mapping_version") or 0)
+        key = (cedant_code, version)
+        profile = profiles.setdefault(
+            key,
+            {
+                "tipe_data": "OS Cedant",
+                "cedant": cedant_name,
+                "cedantCode": cedant_code,
+                "sheetNames": [],
+                "sheetMet": "All sheets",
+                "mappingVersion": version,
+                "mapping": {},
+            },
+        )
+        profile["mapping"].setdefault(field_name, excel_name)
 
-        for sheet_name in scopes:
-            profile = os_profile_rows.setdefault(
-                (cedant_code, _normalize_mapping_value(sheet_name), version),
-                {"metadata": {"cedant": cedant_name, "cedant_code": cedant_code, "sheet_name": sheet_name},
-                 "mapping": {}, "version": version},
-            )
-            profile["mapping"].setdefault(field_name, excel_name)
-
-    latest_by_sheet = {}
-    for (cedant_code, sheet_key, version), profile in os_profile_rows.items():
-        key = (cedant_code, sheet_key)
-        current = latest_by_sheet.get(key)
-        if current is None or version > current["version"]:
-            latest_by_sheet[key] = profile
-
-    grouped = {}
-    for (cedant_code, sheet_key), profile in latest_by_sheet.items():
-        mapping = profile["mapping"]
-        key = (cedant_code, profile["version"], _mapping_fingerprint(mapping))
-        output = grouped.setdefault(key, {
-            "tipe_data": "OS Cedant",
-            "cedant": profile["metadata"]["cedant"],
-            "cedantCode": cedant_code,
-            "sheetNames": [],
-            "mappingVersion": profile["version"],
-            "mapping": mapping,
-        })
-        sheet_name = profile["metadata"]["sheet_name"]
-        if sheet_name and sheet_name not in output["sheetNames"]:
-            output["sheetNames"].append(sheet_name)
-
-    result = []
-    for profile in grouped.values():
-        profile["sheetNames"].sort(key=str.casefold)
-        profile["sheetMet"] = ", ".join(profile["sheetNames"]) or "All sheets"
+    result = list(profiles.values())
+    for profile in result:
         profile["lossRef"] = profile["mapping"].get("doc_no", "—")
         profile["outstanding"] = profile["mapping"].get("outstanding", "—")
         profile["dateOfLoss"] = profile["mapping"].get("dol", "—")
         profile["status"] = (
             "READY" if {"doc_no", "outstanding"} <= profile["mapping"].keys() else "INCOMPLETE"
         )
-        result.append(profile)
     return result
 
 
@@ -1124,55 +975,22 @@ def _build_mapping_version_profiles(rows: list[dict]) -> list[dict]:
         if not field_name or not header_name:
             continue
 
-        argument = row.get("argument") or {}
-        if isinstance(argument, str):
-            try:
-                argument = json.loads(argument)
-            except json.JSONDecodeError as exc:
-                raise HTTPException(
-                    status_code=500,
-                    detail="Aturan mapping tersimpan memiliki argument JSON tidak valid.",
-                ) from exc
-        if not isinstance(argument, dict):
-            raise HTTPException(
-                status_code=500,
-                detail="Argument mapping tersimpan tidak valid.",
-            )
-        sheet_names = (
-            _mapping_argument_sheet_names(argument)
-            if dataset_type == "INFOPACK"
-            else argument.get("sheet_names") or []
-        )
-        if isinstance(sheet_names, str):
-            sheet_names = [sheet_names]
-        scopes = [
-            str(name).strip()
-            for name in sheet_names
-            if str(name).strip()
-        ] or [""]
-
         cedant_code = str(row.get("cedant_code") or "")
         version = int(row.get("mapping_version") or 0)
-        for sheet_name in scopes:
-            key = (
-                cedant_code,
-                dataset_type,
-                _normalize_mapping_value(sheet_name),
-                version,
-            )
-            profile = profiles.setdefault(
-                key,
-                {
-                    "tipe_data": "Infopack" if dataset_type == "INFOPACK" else "OS Cedant",
-                    "cedant": row.get("cedant_name") or cedant_code or "—",
-                    "cedantCode": cedant_code,
-                    "sheetNames": [sheet_name] if sheet_name else [],
-                    "sheetMet": sheet_name or "All sheets",
-                    "mappingVersion": version,
-                    "mapping": {},
-                },
-            )
-            profile["mapping"].setdefault(field_name, header_name)
+        key = (cedant_code, dataset_type, version)
+        profile = profiles.setdefault(
+            key,
+            {
+                "tipe_data": "Infopack" if dataset_type == "INFOPACK" else "OS Cedant",
+                "cedant": row.get("cedant_name") or cedant_code or "—",
+                "cedantCode": cedant_code,
+                "sheetNames": [],
+                "sheetMet": "All sheets",
+                "mappingVersion": version,
+                "mapping": {},
+            },
+        )
+        profile["mapping"].setdefault(field_name, header_name)
 
     return sorted(
         profiles.values(),
@@ -1224,63 +1042,34 @@ def get_column_mappings(db: Session = Depends(get_db)):
     """Mengambil profil Mapping Rules, riwayat versi, field, dan daftar cedant dari database."""
     from ..models.database import DB_MODE, DB_LAST_ERROR
 
-    def mapping_query(
-        mapping_tables: tuple[tuple[str, str], ...],
-    ) -> str:
-        selects = [
-            "SELECT m.cedant_code, "
-            "COALESCE(NULLIF(BTRIM(c.cedant_name), ''), m.cedant_code) AS cedant_name, "
-            "m.header_name AS excel_name, f.field_name, f.dataset_type, "
-            "m.mapping_version, m.is_active "
-            f"FROM {table} m "
-            f"JOIN {webos_table('master_field')} f ON f.field_id = m.field_id "
-            f"LEFT JOIN {webos_table('oscedant_code')} c ON c.cedant_code = m.cedant_code "
-            f"WHERE UPPER(BTRIM(f.dataset_type)) = '{dataset_type}' "
-            for table, dataset_type in mapping_tables
-        ]
-        return " UNION ALL ".join(selects)
-
-    mapping_tables = (
-        (webos_table("mapping_cedant"), "OS CEDANT"),
-        (webos_table("mapping_infopack"), "INFOPACK"),
-    )
     try:
-        mapping_history_rows = db.execute(
-            text(
-                mapping_query(mapping_tables)
-                + " ORDER BY cedant_name, cedant_code, dataset_type, "
-                "mapping_version, field_name"
+        mapping_rows = []
+        for mapping_key, dataset_type in (
+            ("mapping_cedant", "OS CEDANT"),
+            ("mapping_infopack", "INFOPACK"),
+        ):
+            mapping_rows.extend(
+                dict(row)
+                for row in db.execute(
+                    text(
+                        "SELECT m.cedant_code, "
+                        "COALESCE(NULLIF(BTRIM(c.cedant_name), ''), m.cedant_code) "
+                        "AS cedant_name, m.header_name AS excel_name, f.field_name, "
+                        "f.dataset_type, m.mapping_version, m.is_active "
+                        f"FROM {webos_table(mapping_key)} m "
+                        f"JOIN {webos_table('master_field')} f ON f.field_id = m.field_id "
+                        f"LEFT JOIN {webos_table('oscedant_code')} c "
+                        "ON c.cedant_code = m.cedant_code "
+                        "WHERE UPPER(BTRIM(f.dataset_type)) = :dataset_type "
+                        "ORDER BY cedant_name, cedant_code, m.mapping_version, f.field_name"
+                    ),
+                    {"dataset_type": dataset_type},
+                ).mappings().all()
             )
-        ).mappings().all()
-        rows = sorted(
-            (dict(row) for row in mapping_history_rows if row.get("is_active", True)),
-            key=lambda r: (
-                str(r.get("cedant_name") or ""),
-                str(r.get("cedant_code") or ""),
-                str(r.get("field_name") or ""),
-            ),
-        )
         mapping_fields = db.execute(
             text(
                 "SELECT field_name, dataset_type, default_source "
                 f"FROM {webos_table('master_field')} ORDER BY field_id"
-            )
-        ).mappings().all()
-        history_rows = db.execute(
-            text(
-                "SELECT DISTINCT ON (b.cedant_code, "
-                "UPPER(BTRIM(b.dataset_type)), LOWER(BTRIM(t.sheet_name))) "
-                "b.cedant_code, "
-                "COALESCE(NULLIF(BTRIM(c.cedant_name), ''), b.cedant_code) AS cedant_name, "
-                "UPPER(BTRIM(b.dataset_type)) AS dataset_type, t.sheet_name, "
-                "t.mapping_version, t.applied_mapping "
-                f"FROM {webos_table('upload_table')} t "
-                f"JOIN {webos_table('upload_batch')} b ON b.batch_id = t.batch_id "
-                f"LEFT JOIN {webos_table('oscedant_code')} c ON c.cedant_code = b.cedant_code "
-                "WHERE t.status = 'ready' AND t.mapping_version IS NOT NULL "
-                "ORDER BY b.cedant_code, UPPER(BTRIM(b.dataset_type)), "
-                "LOWER(BTRIM(t.sheet_name)), t.mapping_version DESC, "
-                "t.confirmed_at DESC NULLS LAST, t.table_id DESC"
             )
         ).mappings().all()
         cedants = db.execute(
@@ -1305,101 +1094,6 @@ def get_column_mappings(db: Session = Depends(get_db)):
             "db_error": DB_LAST_ERROR or str(exc),
         }
 
-    active_all_sheets = set()
-    active_sheet_scopes = defaultdict(set)
-    for row in rows:
-        key = (
-            row.get("cedant_code") or "",
-            str(row.get("dataset_type") or "").strip().upper(),
-        )
-        argument = row.get("argument") or {}
-        if isinstance(argument, str):
-            argument = json.loads(argument)
-        if not isinstance(argument, dict):
-            raise HTTPException(
-                status_code=500,
-                detail="Argument mapping tersimpan tidak valid.",
-            )
-        sheet_names = (
-            _mapping_argument_sheet_names(argument)
-            if key[1] == "INFOPACK"
-            else argument.get("sheet_names") or []
-        )
-        if isinstance(sheet_names, str):
-            sheet_names = [sheet_names]
-        normalized_sheets = {
-            _normalize_mapping_value(str(sheet))
-            for sheet in sheet_names
-            if str(sheet).strip()
-        }
-        if normalized_sheets:
-            active_sheet_scopes[key].update(normalized_sheets)
-        else:
-            active_all_sheets.add(key)
-
-    for row in history_rows:
-        cedant_code = row.get("cedant_code") or ""
-        dataset_type = str(row.get("dataset_type") or "").strip().upper()
-        sheet_name = str(row.get("sheet_name") or "").strip()
-        scope_key = (cedant_code, dataset_type)
-        if (
-            scope_key in active_all_sheets
-            or _normalize_mapping_value(sheet_name) in active_sheet_scopes[scope_key]
-        ):
-            continue
-        mapping = _applied_mapping_object(row.get("applied_mapping"))
-        for field_name, excel_name in mapping.items():
-            if not excel_name:
-                continue
-            rows.append(
-                {
-                    "cedant_code": cedant_code,
-                    "cedant_name": row.get("cedant_name") or cedant_code,
-                    "excel_name": str(excel_name).strip(),
-                    "field_name": str(field_name),
-                    "dataset_type": dataset_type,
-                    "mapping_version": row.get("mapping_version"),
-                    "argument": {"sheet_names": [sheet_name]} if sheet_name else {},
-                }
-            )
-
-    def infopack_profile_scope(row: dict) -> tuple[str, tuple[str, ...]]:
-        argument = row.get("argument") or {}
-        if isinstance(argument, str):
-            argument = json.loads(argument)
-        if not isinstance(argument, dict):
-            raise HTTPException(
-                status_code=500,
-                detail="Argument mapping tersimpan tidak valid.",
-            )
-        sheet_names = _mapping_argument_sheet_names(argument)
-        scope = tuple(
-            sorted(
-                _normalize_mapping_value(str(sheet))
-                for sheet in sheet_names
-                if str(sheet).strip()
-            )
-        )
-        return str(row.get("cedant_code") or ""), scope
-
-    latest_infopack_versions = {}
-    for row in rows:
-        if str(row.get("dataset_type") or "").strip().upper() != "INFOPACK":
-            continue
-        scope_key = infopack_profile_scope(row)
-        version = int(row.get("mapping_version") or 0)
-        latest_infopack_versions[scope_key] = max(
-            version,
-            latest_infopack_versions.get(scope_key, version),
-        )
-    rows = [
-        row
-        for row in rows
-        if str(row.get("dataset_type") or "").strip().upper() != "INFOPACK"
-        or int(row.get("mapping_version") or 0)
-        == latest_infopack_versions[infopack_profile_scope(row)]
-    ]
-
     normalized_mapping_fields = {}
     for row in mapping_fields:
         if row.get("default_source") != "column":
@@ -1417,59 +1111,19 @@ def get_column_mappings(db: Session = Depends(get_db)):
             },
         )
 
-    profiles = {}
-    for profile in _build_os_mapping_profiles(rows):
-        key = (
-            profile["cedantCode"],
-            profile["cedant"],
-            tuple(sorted(sheet.casefold() for sheet in profile["sheetNames"])),
-            profile["mappingVersion"],
-        )
-        profiles[key] = profile
+    version_profiles = _build_mapping_version_profiles(mapping_rows)
+    active_version_profiles = _build_mapping_version_profiles(
+        [row for row in mapping_rows if row.get("is_active", True)]
+    )
+    latest_profiles = {}
+    for profile in active_version_profiles:
+        key = (profile["cedantCode"], profile["tipe_data"])
+        current = latest_profiles.get(key)
+        if current is None or profile["mappingVersion"] > current["mappingVersion"]:
+            latest_profiles[key] = profile
 
-    for row in rows:
-        dataset_type = str(row.get("dataset_type") or "").strip().upper()
-        if dataset_type == "OS CEDANT":
-            continue
-        field_name = _canonical_field_name(row.get("field_name") or "")
-        excel_name = (row.get("excel_name") or "").strip()
-        if not field_name or not excel_name:
-            continue
-
-        argument = row.get("argument") or {}
-        if isinstance(argument, str):
-            argument = json.loads(argument)
-        if not isinstance(argument, dict):
-            argument = {}
-        sheet_names = (
-            _mapping_argument_sheet_names(argument)
-            if dataset_type == "INFOPACK"
-            else argument.get("sheet_names") or []
-        )
-        if isinstance(sheet_names, str):
-            sheet_names = [sheet_names]
-        cedant_code = row.get("cedant_code") or ""
-        cedant_name = row.get("cedant_name") or cedant_code or "—"
-        key = (cedant_code, cedant_name, tuple(sorted(sheet.lower() for sheet in sheet_names)))
-
-        if key not in profiles:
-            profiles[key] = {
-                "tipe_data": "Infopack" if dataset_type == "INFOPACK" else "OS Cedant",
-                "cedant": cedant_name,
-                "cedantCode": cedant_code,
-                "sheetNames": sheet_names,
-                "sheetMet": ", ".join(sheet_names) if sheet_names else "All sheets",
-                "lossRef": "—",
-                "outstanding": "—",
-                "dateOfLoss": "—",
-                "mapping": {},
-            }
-
-        profile = profiles[key]
-        profile["mapping"][field_name] = excel_name
-
-    result = []
-    for profile in profiles.values():
+    result = list(latest_profiles.values())
+    for profile in result:
         field_names = set(profile["mapping"])
         is_infopack = profile["tipe_data"] == "Infopack"
         profile["lossRef"] = (
@@ -1496,13 +1150,9 @@ def get_column_mappings(db: Session = Depends(get_db)):
             )
             else "INCOMPLETE"
         )
-        result.append(profile)
-
     return {
         "profiles": result,
-        "mapping_versions": _build_mapping_version_profiles(
-            [*mapping_history_rows, *rows]
-        ),
+        "mapping_versions": version_profiles,
         "mapping_fields": list(normalized_mapping_fields.values()),
         "cedants": [
             {
@@ -1541,16 +1191,6 @@ def add_mapping_version(
     cedant_code = str(payload.get("cedant_code") or "").strip()
     if not cedant_code:
         raise HTTPException(status_code=422, detail="Kode cedant wajib dipilih.")
-    sheet_names = payload.get("sheet_names") or []
-    if isinstance(sheet_names, str):
-        sheet_names = [sheet_names]
-    if not isinstance(sheet_names, list):
-        raise HTTPException(status_code=422, detail="sheet_names harus berupa daftar.")
-    sheet_names = list(dict.fromkeys(
-        str(sheet).strip()
-        for sheet in sheet_names
-        if str(sheet).strip()
-    ))
     mapping = payload.get("mapping")
 
     try:
@@ -1604,7 +1244,6 @@ def add_mapping_version(
             {"cedant_code": cedant_code, "dataset_type": dataset_type},
         ).scalar()
         version = max(int(max_version or 0), int(max_upload_version or 0)) + 1
-        argument = {"sheet_names": sheet_names} if sheet_names else {}
         inserts = [
             {
                 "cedant_code": cedant_code,
@@ -1613,7 +1252,6 @@ def add_mapping_version(
                 "source_type": "column",
                 "column_index": None,
                 "header_name": header_name,
-                "argument": json.dumps(argument, ensure_ascii=False),
                 "created_by": session_id,
             }
             for field_name, header_name in normalized_mapping.items()
@@ -1623,9 +1261,9 @@ def add_mapping_version(
             text(
                 f"INSERT INTO {mapping_table} "
                 "(cedant_code, field_id, mapping_version, source_type, column_index, "
-                "header_name, argument, is_active, created_by) "
+                "header_name, is_active, created_by) "
                 "VALUES (:cedant_code, :field_id, :mapping_version, :source_type, "
-                ":column_index, :header_name, CAST(:argument AS jsonb), TRUE, :created_by)"
+                ":column_index, :header_name, TRUE, :created_by)"
             ),
             inserts,
         )
@@ -1633,7 +1271,7 @@ def add_mapping_version(
         return {
             "cedant_code": cedant_code,
             "dataset_type": dataset_type,
-            "sheet_names": sheet_names,
+            "sheet_names": [],
             "mapping_version": version,
             "mapping": normalized_mapping,
         }
@@ -1761,26 +1399,12 @@ def _detect_cedant_from_mapping(db: Session, rows: list, sheet_name: str):
         mappings = db.execute(
             text(
                 "SELECT m.cedant_code, c.cedant_name, m.header_name AS excel_name, "
-                "m.argument, f.field_name "
+                "f.field_name "
                 f"FROM {webos_table('mapping_cedant')} m "
                 f"JOIN {webos_table('master_field')} f ON f.field_id = m.field_id "
                 f"LEFT JOIN {webos_table('oscedant_code')} c ON c.cedant_code = m.cedant_code "
                 "WHERE m.is_active = TRUE AND m.cedant_code IS NOT NULL "
                 "AND UPPER(BTRIM(f.dataset_type)) = 'OS CEDANT'"
-            )
-        ).mappings().all()
-        history_rows = db.execute(
-            text(
-                "SELECT DISTINCT ON (b.cedant_code, LOWER(BTRIM(t.sheet_name))) "
-                "b.cedant_code, c.cedant_name, t.sheet_name, t.applied_mapping "
-                f"FROM {webos_table('upload_table')} t "
-                f"JOIN {webos_table('upload_batch')} b ON b.batch_id = t.batch_id "
-                f"LEFT JOIN {webos_table('oscedant_code')} c ON c.cedant_code = b.cedant_code "
-                "WHERE t.status = 'ready' AND t.mapping_version IS NOT NULL "
-                "AND b.cedant_code IS NOT NULL "
-                "AND UPPER(BTRIM(b.dataset_type)) = 'OS CEDANT' "
-                "ORDER BY b.cedant_code, LOWER(BTRIM(t.sheet_name)), "
-                "t.mapping_version DESC, t.confirmed_at DESC NULLS LAST, t.table_id DESC"
             )
         ).mappings().all()
     except Exception as exc:
@@ -1790,23 +1414,6 @@ def _detect_cedant_from_mapping(db: Session, rows: list, sheet_name: str):
             detail="Gagal mendeteksi cedant dari mapping tersimpan.",
         ) from exc
 
-    for history in history_rows:
-        history_mapping = _applied_mapping_object(history.get("applied_mapping"))
-        for field_name, excel_name in history_mapping.items():
-            if not excel_name:
-                continue
-            mappings.append(
-                {
-                    "cedant_code": history.get("cedant_code"),
-                    "cedant_name": history.get("cedant_name"),
-                    "excel_name": str(excel_name).strip(),
-                    "field_name": field_name,
-                    "argument": {
-                        "sheet_names": [history["sheet_name"]]
-                    } if history.get("sheet_name") else {},
-                }
-            )
-
     candidates = {}
     for mapping in mappings:
         field_name = _canonical_field_name(mapping.get("field_name") or "")
@@ -1814,23 +1421,6 @@ def _detect_cedant_from_mapping(db: Session, rows: list, sheet_name: str):
             continue
         excel_name = mapping.get("excel_name") or ""
         if _normalize_mapping_value(excel_name) not in headers:
-            continue
-
-        argument = mapping.get("argument") or {}
-        if isinstance(argument, str):
-            argument = json.loads(argument)
-        if not isinstance(argument, dict):
-            raise HTTPException(
-                status_code=500,
-                detail=f"Argument mapping untuk cedant {mapping['cedant_code']} tidak valid.",
-            )
-        sheet_names = argument.get("sheet_names") or []
-        if isinstance(sheet_names, str):
-            sheet_names = [sheet_names]
-        if sheet_names and sheet_name and not any(
-            _normalize_mapping_value(str(name)) == _normalize_mapping_value(sheet_name)
-            for name in sheet_names
-        ):
             continue
 
         code = mapping["cedant_code"]
@@ -2359,7 +1949,6 @@ INFOPACK_FIELD_LABELS = {
     "surplus_outstanding": "Surplus Outstanding",
     "qs_outstanding": "QS Outstanding",
 }
-WORKFLOW_RAW_META_KEY = "__claim_on_duty__"
 MAPPING_FIELD_ALIASES = {
     "doc_no": "loss_ref",
     "title": "insured",
@@ -2646,7 +2235,7 @@ def _suggest_existing_mapping(
     catalog: list[dict],
     file_name: Optional[str] = None,
 ) -> tuple[Optional[int], dict[str, str], set[str]]:
-    """Memilih rule yang sesuai dengan cedant, dataset, sheet, file, lalu mencocokkannya ke header upload."""
+    """Memilih rule terbaru per cedant/dataset yang cocok dengan header sheet."""
     mapping_table = _mapping_table_for_dataset(dataset_type)
     active_filter = (
         ""
@@ -2656,7 +2245,7 @@ def _suggest_existing_mapping(
     rows = db.execute(
         text(
             "SELECT m.mapping_version, f.field_name, m.header_name, "
-            "m.column_index, m.argument "
+            "m.column_index "
             f"FROM {mapping_table} m "
             f"JOIN {webos_table('master_field')} f ON f.field_id = m.field_id "
             "WHERE m.cedant_code = :cedant_code "
@@ -2674,22 +2263,8 @@ def _suggest_existing_mapping(
     }
     by_version: dict[int, dict[str, str]] = {}
     configured_fields_by_version: dict[int, set[str]] = {}
-    version_scores: dict[int, int] = {}
-    source_scoped_versions: set[int] = set()
     all_rule_fields: set[str] = set()
-    has_rule_rows = False
     for row in rows:
-        has_rule_rows = True
-        argument = row.get("argument") or {}
-        if isinstance(argument, str):
-            try:
-                argument = json.loads(argument)
-            except json.JSONDecodeError as exc:
-                raise HTTPException(
-                    status_code=500, detail="Aturan mapping tersimpan memiliki argument JSON tidak valid."
-                ) from exc
-        if not isinstance(argument, dict):
-            raise HTTPException(status_code=500, detail="Argument mapping tersimpan tidak valid.")
         raw_field_name = row.get("field_name") or ""
         field_name = raw_field_name
         is_legacy_cob_rule = False
@@ -2697,9 +2272,6 @@ def _suggest_existing_mapping(
             is_legacy_cob_rule = _mapping_key(field_name) == "cob"
             field_name = _infopack_mapping_key(field_name)
         header_name = row.get("header_name") or ""
-        sheet_names = argument.get("sheet_names") or []
-        if isinstance(sheet_names, str):
-            sheet_names = [sheet_names]
         column_index = row.get("column_index")
         indexed_header = (
             headers[int(column_index) - 1]
@@ -2708,13 +2280,6 @@ def _suggest_existing_mapping(
             else ""
         )
         if dataset_type.upper() == "INFOPACK":
-            match_score = _mapping_source_match_score(
-                argument,
-                sheet_name,
-                file_name,
-            )
-            if not match_score:
-                continue
             if field_name in catalog_fields and (header_name or indexed_header):
                 configured_header = (
                     header_lookup.get(_normalize_mapping_value(header_name))
@@ -2726,30 +2291,11 @@ def _suggest_existing_mapping(
                     else None
                 )
                 if configured_header:
-                    if not argument.get("source_tables") or match_score == 2:
-                        all_rule_fields.add(field_name)
-        else:
-            match_score = 1
-            if (
-                dataset_type.upper() != "OS CEDANT"
-                and sheet_names
-                and not any(
-                    _normalize_mapping_value(str(name))
-                    == _normalize_mapping_value(sheet_name)
-                    for name in sheet_names
-                )
-            ):
-                continue
+                    all_rule_fields.add(field_name)
         if field_name not in catalog_fields or not (header_name or indexed_header):
             continue
         version = int(row["mapping_version"])
         by_version.setdefault(version, {})
-        version_scores[version] = max(
-            match_score,
-            version_scores.get(version, match_score),
-        )
-        if dataset_type.upper() == "INFOPACK" and argument.get("source_tables"):
-            source_scoped_versions.add(version)
         header = (
             header_lookup.get(_normalize_mapping_value(header_name))
             if header_name
@@ -2770,32 +2316,13 @@ def _suggest_existing_mapping(
             by_version[version][field_name] = header
 
     if dataset_type.upper() == "INFOPACK" and configured_fields_by_version:
-        exact_versions = [
-            version
-            for version in configured_fields_by_version
-            if version_scores[version] == 2
-        ]
-        source_scoped_candidates = [
-            version
-            for version in source_scoped_versions
-            if version in configured_fields_by_version
-        ]
-        if exact_versions:
-            version = max(exact_versions)
-        elif len(source_scoped_candidates) == 1:
-            version = source_scoped_candidates[0]
-            if version_scores[version] != 2:
-                return version, by_version.get(version, {}), set()
-        elif source_scoped_candidates:
-            return None, {}, set()
-        else:
-            version = max(configured_fields_by_version)
+        version = max(configured_fields_by_version)
         return (
             version,
             by_version.get(version, {}),
             configured_fields_by_version[version],
         )
-    if dataset_type.upper() == "INFOPACK" and has_rule_rows:
+    if dataset_type.upper() == "INFOPACK" and rows:
         return None, {}, all_rule_fields
 
     required = _workflow_required_fields(dataset_type)
@@ -3020,9 +2547,13 @@ def _auto_confirm_mapped_sheets(
         if sheet["status"] != "needs_review" or not sheet["mapping_complete"]:
             continue
         try:
+            payload = {"mapping": sheet["suggested_mapping"]}
+            workflow_metadata = sheet.get("workflow_metadata") or {}
+            if workflow_metadata.get("__cob"):
+                payload["cob"] = workflow_metadata["__cob"]
             confirmed = confirm_upload_table_mapping(
                 sheet["table_id"],
-                {"mapping": sheet["suggested_mapping"]},
+                payload,
                 db,
                 session_id,
             )
@@ -3115,6 +2646,105 @@ def _is_infopack_summary_row(data: dict, mapping: dict[str, str]) -> bool:
     return False
 
 
+def _iter_raw_cell_rows(
+    table_id: int,
+    cedant_code: str,
+    headers: list[str],
+    source_rows: list[dict],
+) -> Iterator[dict]:
+    first_excel_row = next(
+        (
+            int(row["excel_row"])
+            for row in source_rows
+            if row.get("excel_row") is not None
+        ),
+        None,
+    )
+    for ordinal, source_row in enumerate(source_rows, start=1):
+        excel_row = source_row.get("excel_row")
+        row_number = (
+            int(excel_row) - first_excel_row + 1
+            if excel_row is not None and first_excel_row is not None
+            else ordinal
+        )
+        data = source_row.get("data") or {}
+        cell_types = source_row.get("cell_types") or {}
+        for source_column_index, header in enumerate(headers, start=1):
+            value = data.get(header)
+            cell_type = cell_types.get(header)
+            if not cell_type:
+                if value is None:
+                    cell_type = "blank"
+                elif isinstance(value, bool):
+                    cell_type = "boolean"
+                elif isinstance(value, Number):
+                    cell_type = "number"
+                elif isinstance(value, (date, datetime)):
+                    cell_type = "date"
+                else:
+                    cell_type = "text"
+            yield {
+                "table_id": table_id,
+                "cedant_code": cedant_code,
+                "row_number": row_number,
+                "source_column_index": source_column_index,
+                "cell_value": (
+                    None
+                    if value is None or cell_type == "blank"
+                    else str(value)
+                ),
+                "cell_type": cell_type,
+            }
+
+
+def _build_raw_cell_rows(
+    table_id: int,
+    cedant_code: str,
+    headers: list[str],
+    source_rows: list[dict],
+) -> list[dict]:
+    """Flatten sheet rows into one SQL record per source cell."""
+    return list(_iter_raw_cell_rows(table_id, cedant_code, headers, source_rows))
+
+
+def _insert_raw_cell_rows(
+    db: Session,
+    table_id: int,
+    cedant_code: str,
+    headers: list[str],
+    source_rows: list[dict],
+) -> None:
+    columns = (
+        "table_id",
+        "cedant_code",
+        "row_number",
+        "source_column_index",
+        "cell_value",
+        "cell_type",
+    )
+    cells = iter(_iter_raw_cell_rows(table_id, cedant_code, headers, source_rows))
+    while True:
+        batch = list(islice(cells, RAW_CELL_INSERT_BATCH_SIZE))
+        if not batch:
+            return
+
+        values = []
+        parameters = {}
+        for row_index, cell in enumerate(batch):
+            placeholders = []
+            for column in columns:
+                parameter_name = f"{column}_{row_index}"
+                placeholders.append(f":{parameter_name}")
+                parameters[parameter_name] = cell[column]
+            values.append(f"({', '.join(placeholders)})")
+
+        insert_sql = text(
+            f"INSERT INTO {webos_table('raw_rows')} "
+            f"({', '.join(columns)}) VALUES {', '.join(values)}"
+        )
+        db.execute(insert_sql, parameters)
+
+
 def _read_workflow_raw_rows(
     db: Session,
     *,
@@ -3125,34 +2755,47 @@ def _read_workflow_raw_rows(
     month: int,
     year: int,
     table_id: int,
-) -> list[tuple[MasterRawRow, dict, dict]]:
-    """Memuat raw row milik sheet upload tertentu beserta metadata nomor baris Excel."""
-    rows = (
-        db.query(MasterRawRow)
-        .filter(
-            MasterRawRow.session_id == session_id,
-            MasterRawRow.cedant_code == cedant_code,
-            MasterRawRow.file_name == file_name,
-            MasterRawRow.sheet_name == sheet_name,
-            MasterRawRow.month == month,
-            MasterRawRow.year == year,
+) -> list[tuple[dict, dict]]:
+    """Rebuild sheet rows from per-cell SQL records, ordered by source row and column."""
+    rows = db.execute(
+        text(
+            "SELECT r.row_number, r.source_column_index, r.cell_value, "
+            "COALESCE(NULLIF(BTRIM(h.original_header), ''), "
+            "'Unnamed: ' || (r.source_column_index - 1)::text) AS header_name "
+            f"FROM {webos_table('raw_rows')} r "
+            f"JOIN {webos_table('upload_table')} u ON u.table_id = r.table_id "
+            f"JOIN {webos_table('upload_batch')} b ON b.batch_id = u.batch_id "
+            f"LEFT JOIN {webos_table('header_library')} h "
+            "ON h.table_id = r.table_id "
+            "AND h.source_column_index = r.source_column_index "
+            "WHERE r.table_id = :table_id AND r.cedant_code = :cedant_code "
+            "AND u.sheet_name = :sheet_name AND b.file_name = :file_name "
+            "AND b.reporting_month = :month AND b.reporting_year = :year "
+            "AND b.uploaded_by = :session_id "
+            "ORDER BY r.row_number, r.source_column_index"
+        ),
+        {
+            "table_id": table_id,
+            "cedant_code": cedant_code,
+            "sheet_name": sheet_name,
+            "file_name": file_name,
+            "month": month,
+            "year": year,
+            "session_id": session_id,
+        },
+    ).mappings().all()
+    grouped: dict[int, dict] = {}
+    for row in rows:
+        row_number = int(row["row_number"])
+        header_name = str(row["header_name"])
+        value = row.get("cell_value")
+        grouped.setdefault(row_number, {})[header_name] = (
+            "" if value is None else str(value)
         )
-        .order_by(MasterRawRow.id)
-        .all()
-    )
-    selected = []
-    for raw in rows:
-        try:
-            stored = json.loads(raw.full_row_data)
-        except (TypeError, json.JSONDecodeError) as exc:
-            raise HTTPException(
-                status_code=500,
-                detail=f"Arsip raw row {raw.id} tidak berisi JSON valid.",
-            ) from exc
-        metadata = stored.pop(WORKFLOW_RAW_META_KEY, {})
-        if str(metadata.get("table_id", "")) == str(table_id):
-            selected.append((raw, stored, metadata))
-    return selected
+    return [
+        (data, {"excel_row": row_number})
+        for row_number, data in sorted(grouped.items())
+    ]
 
 
 def _mapping_field_ids(catalog: list[dict]) -> dict[str, int]:
@@ -3172,9 +2815,10 @@ def _upload_table_context(
     row = db.execute(
         text(
             "SELECT t.table_id, t.batch_id, t.sheet_name, t.sheet_index, "
-            "t.mapping_version, t.applied_mapping, t.status AS table_status, "
+            "t.mapping_version, t.status AS table_status, "
             "b.cedant_code, b.dataset_type, b.file_name, b.reporting_month, "
-            "b.reporting_year, b.uploaded_by, b.status AS batch_status "
+            "b.reporting_year, b.uploaded_by, b.uploaded_at, "
+            "b.status AS batch_status "
             f"FROM {webos_table('upload_table')} t "
             f"JOIN {webos_table('upload_batch')} b ON b.batch_id = t.batch_id "
             "WHERE t.table_id = :table_id AND b.uploaded_by = :session_id"
@@ -3185,6 +2829,50 @@ def _upload_table_context(
     if not row:
         raise HTTPException(status_code=404, detail="Sheet upload tidak ditemukan.")
     return dict(row)
+
+
+def _upload_job_for_context(db: Session, context: dict) -> Optional[UploadJob]:
+    """Mencari job kompatibilitas terdekat tanpa menyimpan job ID di WEBOS JSON."""
+    if not _optional_table_exists(db, "upload_jobs"):
+        return None
+    dataset_type = str(context["dataset_type"]).strip().upper()
+    display_type = "Infopack" if dataset_type == "INFOPACK" else "OS Cedant"
+    jobs = (
+        db.query(UploadJob)
+        .filter(
+            UploadJob.session_id == context["uploaded_by"],
+            UploadJob.file_name == context["file_name"],
+            UploadJob.bulan == f"{int(context['reporting_month']):02d}",
+            UploadJob.tahun == str(context["reporting_year"]),
+            UploadJob.tipe_data == display_type,
+        )
+        .order_by(UploadJob.created_at.desc(), UploadJob.id.desc())
+        .all()
+    )
+    if not jobs:
+        return None
+    uploaded_at = context.get("uploaded_at")
+    if uploaded_at is None:
+        return jobs[0]
+
+    def time_distance(job: UploadJob) -> float:
+        if job.created_at is None:
+            return float("inf")
+        created_at = job.created_at
+        if created_at.tzinfo != uploaded_at.tzinfo:
+            created_at = created_at.replace(tzinfo=None)
+            comparable_upload = uploaded_at.replace(tzinfo=None)
+        else:
+            comparable_upload = uploaded_at
+        return abs((created_at - comparable_upload).total_seconds())
+
+    return min(
+        jobs,
+        key=lambda job: (
+            time_distance(job),
+            -int(job.id),
+        ),
+    )
 
 
 def _table_headers(db: Session, table_id: int) -> list[str]:
@@ -3298,62 +2986,6 @@ def _validate_required_mapping_catalog(dataset_type: str, catalog: list[dict]) -
         )
 
 
-def _add_mapping_sheet_scope(
-    db: Session,
-    cedant_code: str,
-    dataset_type: str,
-    mapping_version: int,
-    sheet_name: str,
-) -> None:
-    """Menambahkan nama sheet ke scope versi Mapping Rules yang digunakan ulang."""
-    mapping_table = _mapping_table_for_dataset(dataset_type)
-    rows = db.execute(
-        text(
-            "SELECT m.mapping_id, m.argument "
-            f"FROM {mapping_table} m "
-            f"JOIN {webos_table('master_field')} f ON f.field_id = m.field_id "
-            "WHERE m.cedant_code = :cedant_code "
-            "AND m.mapping_version = :mapping_version "
-            "AND UPPER(BTRIM(f.dataset_type)) = :dataset_type"
-        ),
-        {
-            "cedant_code": cedant_code,
-            "mapping_version": mapping_version,
-            "dataset_type": dataset_type.upper(),
-        },
-    ).mappings()
-    normalized_sheet = _normalize_mapping_value(sheet_name)
-    for row in rows:
-        argument = row.get("argument") or {}
-        if isinstance(argument, str):
-            argument = json.loads(argument)
-        if not isinstance(argument, dict):
-            raise HTTPException(
-                status_code=500,
-                detail="Argument mapping tersimpan tidak valid.",
-            )
-        sheet_names = argument.get("sheet_names") or []
-        if isinstance(sheet_names, str):
-            sheet_names = [sheet_names]
-        if any(
-            _normalize_mapping_value(str(name)) == normalized_sheet
-            for name in sheet_names
-        ):
-            continue
-        argument["sheet_names"] = [*sheet_names, sheet_name]
-        db.execute(
-            text(
-                f"UPDATE {mapping_table} "
-                "SET argument = CAST(:argument AS jsonb) "
-                "WHERE mapping_id = :mapping_id"
-            ),
-            {
-                "argument": json.dumps(argument, ensure_ascii=False),
-                "mapping_id": row["mapping_id"],
-            },
-        )
-
-
 def _select_legacy_mapping_version(
     db: Session,
     context: dict,
@@ -3363,55 +2995,8 @@ def _select_legacy_mapping_version(
 ) -> tuple[int, bool]:
     """Menggunakan ulang atau membuat versi mapping untuk alur legacy dan Infopack."""
     mapping_table = _mapping_table_for_dataset(context["dataset_type"])
-    is_infopack = context["dataset_type"].upper() == "INFOPACK"
-    file_name = context.get("file_name")
     headers = _table_headers(db, table_id)
-    source_file_filter = (
-        "AND b.file_name = :file_name "
-        if is_infopack and file_name
-        else ""
-    )
-    history = db.execute(
-        text(
-            "SELECT t.table_id, t.mapping_version, t.applied_mapping "
-            f"FROM {webos_table('upload_table')} t "
-            f"JOIN {webos_table('upload_batch')} b ON b.batch_id = t.batch_id "
-            "WHERE b.cedant_code = :cedant_code "
-            "AND UPPER(BTRIM(b.dataset_type)) = :dataset_type "
-            f"{source_file_filter}"
-            "AND t.sheet_name = :sheet_name AND t.mapping_version IS NOT NULL "
-            "AND t.table_id <> :table_id"
-        ),
-        {
-            "cedant_code": context["cedant_code"],
-            "dataset_type": context["dataset_type"].upper(),
-            "file_name": file_name,
-            "sheet_name": context["sheet_name"],
-            "table_id": table_id,
-        },
-    ).mappings()
     fingerprint = _mapping_fingerprint(mapping)
-    for row in history:
-        previous = row.get("applied_mapping") or {}
-        if isinstance(previous, str):
-            try:
-                previous = json.loads(previous)
-            except json.JSONDecodeError:
-                continue
-        if isinstance(previous, dict) and isinstance(previous.get("mapping"), dict):
-            previous = previous["mapping"]
-        if isinstance(previous, dict):
-            try:
-                previous = _normalize_requested_mapping(
-                    previous,
-                    _table_headers(db, int(row["table_id"])),
-                    catalog,
-                    context["dataset_type"].upper(),
-                )
-            except HTTPException:
-                pass
-            if _mapping_fingerprint(previous) == fingerprint:
-                return int(row["mapping_version"]), False
 
     persistable_fields = {
         field["field_name"]
@@ -3422,7 +3007,7 @@ def _select_legacy_mapping_version(
         db_history = db.execute(
             text(
                 "SELECT m.mapping_version, f.field_name, m.header_name, "
-                "m.column_index, m.argument "
+                "m.column_index "
                 f"FROM {mapping_table} m "
                 f"JOIN {webos_table('master_field')} f ON f.field_id = m.field_id "
                 "WHERE m.cedant_code = :cedant_code "
@@ -3436,34 +3021,6 @@ def _select_legacy_mapping_version(
         ).mappings()
         db_versions: dict[int, dict[str, str]] = {}
         for row in db_history:
-            argument = row.get("argument") or {}
-            if isinstance(argument, str):
-                try:
-                    argument = json.loads(argument)
-                except json.JSONDecodeError:
-                    continue
-            source_tables = argument.get("source_tables") or []
-            if is_infopack and source_tables:
-                scope_score = _mapping_source_match_score(
-                    argument,
-                    context["sheet_name"],
-                    file_name,
-                )
-                has_file_scope = any(
-                    isinstance(source, dict) and source.get("file_name")
-                    for source in source_tables
-                )
-                if scope_score == 0 or (has_file_scope and scope_score < 2):
-                    continue
-            sheet_names = argument.get("sheet_names") or [] if isinstance(argument, dict) else []
-            if isinstance(sheet_names, str):
-                sheet_names = [sheet_names]
-            if sheet_names and not any(
-                _normalize_mapping_value(str(name))
-                == _normalize_mapping_value(context["sheet_name"])
-                for name in sheet_names
-            ):
-                continue
             field_name = row.get("field_name")
             header_name = row.get("header_name")
             column_index = row.get("column_index")
@@ -3528,18 +3085,6 @@ def _select_legacy_mapping_version(
             "source_type": "column",
             "column_index": column_index,
             "header_name": None if _is_unnamed_header(header) else header,
-            "argument": json.dumps(
-                {
-                    "source_tables": [
-                        {
-                            "file_name": file_name,
-                            "sheet_name": context["sheet_name"],
-                        }
-                    ]
-                }
-                if is_infopack and file_name
-                else {"sheet_names": [context["sheet_name"]]}
-            ),
             "created_by": context["uploaded_by"],
         })
     if inserts:
@@ -3548,9 +3093,9 @@ def _select_legacy_mapping_version(
             text(
                 f"INSERT INTO {mapping_table} "
                 "(cedant_code, field_id, mapping_version, source_type, column_index, "
-                "header_name, argument, is_active, created_by) "
+                "header_name, is_active, created_by) "
                 "VALUES (:cedant_code, :field_id, :mapping_version, :source_type, "
-                ":column_index, :header_name, CAST(:argument AS jsonb), TRUE, :created_by)"
+                ":column_index, :header_name, TRUE, :created_by)"
             ),
             inserts,
         )
@@ -3580,56 +3125,6 @@ def _select_mapping_version(
     )
     column_mapping = _column_mapping_rules(mapping, catalog)
 
-    history = db.execute(
-        text(
-            "SELECT t.table_id, t.mapping_version, t.applied_mapping "
-            f"FROM {webos_table('upload_table')} t "
-            f"JOIN {webos_table('upload_batch')} b ON b.batch_id = t.batch_id "
-            "WHERE b.cedant_code = :cedant_code "
-            "AND UPPER(BTRIM(b.dataset_type)) = :dataset_type "
-            "AND t.mapping_version IS NOT NULL "
-            "AND t.table_id <> :table_id"
-        ),
-        {
-            "cedant_code": context["cedant_code"],
-            "dataset_type": context["dataset_type"].upper(),
-            "table_id": table_id,
-        },
-    ).mappings()
-    for row in history:
-        previous = row.get("applied_mapping") or {}
-        if isinstance(previous, str):
-            try:
-                previous = json.loads(previous)
-            except json.JSONDecodeError:
-                continue
-        if isinstance(previous, dict) and isinstance(previous.get("mapping"), dict):
-            previous = previous["mapping"]
-        if isinstance(previous, dict):
-            try:
-                previous = _normalize_requested_mapping(
-                    previous,
-                    _table_headers(db, int(row["table_id"])),
-                    catalog,
-                    context["dataset_type"].upper(),
-                )
-            except HTTPException:
-                pass
-            identical = _find_identical_mapping_version(
-                column_mapping,
-                [(int(row["mapping_version"]), previous)],
-                catalog,
-            )
-            if identical is not None:
-                _add_mapping_sheet_scope(
-                    db,
-                    context["cedant_code"],
-                    context["dataset_type"],
-                    identical,
-                    context["sheet_name"],
-                )
-                return identical, False
-
     db_history = db.execute(
         text(
             "SELECT m.mapping_version, f.field_name, m.header_name "
@@ -3656,13 +3151,6 @@ def _select_mapping_version(
         catalog,
     )
     if identical is not None:
-        _add_mapping_sheet_scope(
-            db,
-            context["cedant_code"],
-            context["dataset_type"],
-            identical,
-            context["sheet_name"],
-        )
         return identical, False
 
     existing = db.execute(
@@ -3706,7 +3194,6 @@ def _select_mapping_version(
                 None,
             ),
             "header_name": header,
-            "argument": json.dumps({"sheet_names": [context["sheet_name"]]}),
             "created_by": context["uploaded_by"],
         })
     if inserts:
@@ -3716,9 +3203,9 @@ def _select_mapping_version(
             text(
                 f"INSERT INTO {mapping_cedant_table} "
                 "(cedant_code, field_id, mapping_version, source_type, column_index, "
-                "header_name, argument, is_active, created_by) "
+                "header_name, is_active, created_by) "
                 "VALUES (:cedant_code, :field_id, :mapping_version, :source_type, "
-                ":column_index, :header_name, CAST(:argument AS jsonb), TRUE, :created_by)"
+                ":column_index, :header_name, TRUE, :created_by)"
             ),
             inserts,
         )
@@ -4458,16 +3945,14 @@ def _save_master_upload(
     table_id = db.execute(
         text(
             f"INSERT INTO {webos_table('upload_table')} "
-            "(batch_id, sheet_name, sheet_index, applied_mapping, status) "
-            "VALUES (:batch_id, :sheet_name, :sheet_index, "
-            "CAST(:applied_mapping AS jsonb), 'processed') "
+            "(batch_id, sheet_name, sheet_index, status) "
+            "VALUES (:batch_id, :sheet_name, :sheet_index, 'processed') "
             "RETURNING table_id"
         ),
         {
             "batch_id": batch_id,
             "sheet_name": sheet_name,
             "sheet_index": sheet_index,
-            "applied_mapping": json.dumps(effective_col_map, ensure_ascii=False),
         },
     ).scalar_one()
 
@@ -4526,8 +4011,6 @@ def _save_master_upload(
             upload_batch_id=batch_id,
         )
     stats["period_rows_replaced"] = period_rows_replaced
-    month_value = month
-    year_value = year
     source_rows = raw_result.get("rows") or []
     sample_row_data = source_rows[0]["data"] if source_rows else {}
     mapped_excel_cols = {
@@ -4561,38 +4044,13 @@ def _save_master_upload(
                 total_rows=raw_result["total_rows"],
             )
         )
-    # Simpan setiap baris asli Excel sebagai JSON agar kolom dinamis tetap tersedia.
-    raw_objects = []
-    for index, source_row in enumerate(source_rows):
-        row_data = dict(source_row.get("data") or {})
-        if not row_data:
-            continue
-        excel_row = source_row.get("excel_row")
-        primary_key = _raw_value(
-            row_data, effective_col_map, "loss_ref", "doc_no", "insured", "title"
-        ) or (str(excel_row) if excel_row is not None else "")
-        row_data[WORKFLOW_RAW_META_KEY] = {
-            "batch_id": batch_id,
-            "table_id": table_id,
-            "job_id": effective_job_id,
-            "excel_row": excel_row,
-        }
-        raw_objects.append(
-            MasterRawRow(
-                job_id=effective_job_id,
-                session_id=session_id,
-                target_table=target_table,
-                cedant_code=cedant_code,
-                primary_key_value=primary_key or None,
-                month=month_value,
-                year=year_value,
-                file_name=file_name,
-                sheet_name=sheet_name,
-                full_row_data=json.dumps(row_data, ensure_ascii=False),
-            )
-        )
-    if raw_objects:
-        db.bulk_save_objects(raw_objects)
+    _insert_raw_cell_rows(
+        db,
+        table_id,
+        cedant_code,
+        scanned_headers,
+        source_rows,
+    )
 
     result_table_name = None
     result_rows_appended = 0
@@ -5066,18 +4524,14 @@ async def prepare_master_upload(
                 table_id = db.execute(
                     text(
                         f"INSERT INTO {webos_table('upload_table')} "
-                        "(batch_id, sheet_name, sheet_index, mapping_version, applied_mapping, status) "
-                        "VALUES (:batch_id, :sheet_name, :sheet_index, NULL, "
-                        "CAST(:applied_mapping AS jsonb), 'skipped') RETURNING table_id"
+                        "(batch_id, sheet_name, sheet_index, mapping_version, status) "
+                        "VALUES (:batch_id, :sheet_name, :sheet_index, NULL, 'skipped') "
+                        "RETURNING table_id"
                     ),
                     {
                         "batch_id": batch_id,
                         "sheet_name": selected_sheet,
                         "sheet_index": sheet_index,
-                        "applied_mapping": json.dumps(
-                            {"mapping": {}, **sheet_workflow_metadata},
-                            ensure_ascii=False,
-                        ),
                     },
                 ).scalar_one()
                 _, missing = _workflow_mapping_status(
@@ -5144,18 +4598,14 @@ async def prepare_master_upload(
             table_id = db.execute(
                 text(
                     f"INSERT INTO {webos_table('upload_table')} "
-                    "(batch_id, sheet_name, sheet_index, mapping_version, applied_mapping, status) "
-                    "VALUES (:batch_id, :sheet_name, :sheet_index, NULL, "
-                    "CAST(:applied_mapping AS jsonb), :status) RETURNING table_id"
+                    "(batch_id, sheet_name, sheet_index, mapping_version, status) "
+                    "VALUES (:batch_id, :sheet_name, :sheet_index, NULL, :status) "
+                    "RETURNING table_id"
                 ),
                 {
                     "batch_id": batch_id,
                     "sheet_name": selected_sheet,
                     "sheet_index": sheet_index,
-                    "applied_mapping": json.dumps(
-                        {"mapping": proposed_mapping, **sheet_workflow_metadata},
-                        ensure_ascii=False,
-                    ),
                     "status": sheet_status,
                 },
             ).scalar_one()
@@ -5205,40 +4655,13 @@ async def prepare_master_upload(
                         total_rows=parsed["total_rows"],
                     )
                 )
-            # Simpan isi lengkap setiap baris Excel sebagai JSON untuk proses review mapping.
-            raw_row_mappings = []
-            for source_row in parsed["rows"]:
-                row_data = dict(source_row["data"])
-                raw_primary_key = _raw_value(
-                    row_data, proposed_mapping, "loss_ref", "doc_no", "insured", "title"
-                )
-                if not raw_primary_key:
-                    raw_primary_key = str(source_row["excel_row"])
-                row_data[WORKFLOW_RAW_META_KEY] = {
-                    "batch_id": batch_id,
-                    "table_id": table_id,
-                    "job_id": effective_job_id,
-                    "excel_row": source_row["excel_row"],
-                }
-                raw_row_mappings.append(
-                    {
-                        "job_id": effective_job_id,
-                        "session_id": session_id,
-                        "target_table": _target_table(display_type),
-                        "cedant_code": resolved_cedant,
-                        "primary_key_value": raw_primary_key[:500] or None,
-                        "month": month,
-                        "year": year,
-                        "file_name": file_name,
-                        "sheet_name": selected_sheet,
-                        "full_row_data": json.dumps(row_data, ensure_ascii=False),
-                    }
-                )
-            for start in range(0, len(raw_row_mappings), 1000):
-                db.bulk_insert_mappings(
-                    MasterRawRow,
-                    raw_row_mappings[start : start + 1000],
-                )
+            _insert_raw_cell_rows(
+                db,
+                table_id,
+                resolved_cedant,
+                headers,
+                parsed["rows"],
+            )
             total_rows += parsed["total_rows"]
             complete, missing = _workflow_mapping_status(
                 proposed_mapping,
@@ -5268,6 +4691,11 @@ async def prepare_master_upload(
                     "headers": headers,
                     "suggested_mapping": proposed_mapping,
                     "suggested_version": existing_version,
+                    "workflow_metadata": {
+                        key: value
+                        for key, value in sheet_workflow_metadata.items()
+                        if key == "__cob"
+                    },
                     "mapping_complete": complete,
                     "missing_fields": list(missing),
                     "status": sheet_status,
@@ -5386,9 +4814,17 @@ def get_upload_table_mapping(
         year=int(context["reporting_year"]),
         table_id=table_id,
     )
-    samples = [data for _, data, _ in raw_rows[:5]]
-    current_version, existing_map, _ = (
-        _suggest_existing_mapping(
+    samples = [data for data, _ in raw_rows[:5]]
+    if context["table_status"] == "ready":
+        current_version, existing_map = _load_confirmed_upload_mapping(
+            db,
+            context["cedant_code"],
+            dataset_type,
+            context["sheet_name"],
+            table_id=table_id,
+        )
+    else:
+        current_version, existing_map, _ = _suggest_existing_mapping(
             db,
             context["cedant_code"],
             dataset_type,
@@ -5397,7 +4833,6 @@ def get_upload_table_mapping(
             catalog,
             context["file_name"] if dataset_type == "INFOPACK" else None,
         )
-    )
     field_details = []
     for field in catalog:
         field_name = field["field_name"]
@@ -5420,22 +4855,21 @@ def get_upload_table_mapping(
                 for column_index, header in enumerate(headers, start=1)
             ] if field.get("default_source") == "column" else [],
         })
-    stored_mapping = context.get("applied_mapping") or {}
-    if isinstance(stored_mapping, str):
-        stored_mapping = json.loads(stored_mapping)
-    workflow_metadata = {}
-    if isinstance(stored_mapping, dict) and isinstance(stored_mapping.get("mapping"), dict):
-        workflow_metadata = {
-            key: value
-            for key, value in stored_mapping.items()
-            if key != "mapping"
-        }
-        stored_mapping = stored_mapping["mapping"]
+    if dataset_type == "INFOPACK":
+        auto_mapping = _infopack_rule_mapping(
+            headers,
+            catalog,
+            existing_map,
+            [{"data": data} for data in samples],
+        )
     else:
-        stored_mapping = stored_mapping if isinstance(stored_mapping, dict) else {}
-    if dataset_type == "INFOPACK" and "cob" in stored_mapping:
-        stored_mapping.setdefault("class_code", stored_mapping["cob"])
-        stored_mapping.pop("cob")
+        auto_mapping = _auto_mapping_for_catalog(
+            headers,
+            dataset_type,
+            catalog,
+            existing_map,
+        )
+    suggested_mapping = {**auto_mapping, **existing_map}
     return {
         "table_id": table_id,
         "batch_id": context["batch_id"],
@@ -5447,7 +4881,7 @@ def get_upload_table_mapping(
         "status": context["table_status"],
         "mapping_version": context["mapping_version"],
         "suggested_version": current_version,
-        "suggested_mapping": stored_mapping or existing_map,
+        "suggested_mapping": suggested_mapping,
         "field_catalog": field_details,
         "headers": headers,
         "sample_rows": [
@@ -5455,7 +4889,7 @@ def get_upload_table_mapping(
                 "excel_row": metadata.get("excel_row"),
                 "values": data,
             }
-            for _, data, metadata in raw_rows[:5]
+            for data, metadata in raw_rows[:5]
         ],
         "total_rows": len(raw_rows),
     }
@@ -5476,49 +4910,54 @@ def confirm_upload_table_mapping(
                 status_code=409,
                 detail="Sheet ini sudah selesai diproses atau ditandai tidak dipakai.",
             )
-        stored_mapping = context.get("applied_mapping") or {}
-        if isinstance(stored_mapping, str):
-            stored_mapping = json.loads(stored_mapping)
-        if isinstance(stored_mapping, dict) and isinstance(stored_mapping.get("mapping"), dict):
-            workflow_metadata = {
-                key: value
-                for key, value in stored_mapping.items()
-                if key != "mapping"
-            }
-            stored_mapping = stored_mapping["mapping"]
-        else:
-            workflow_metadata = {}
-            stored_mapping = stored_mapping if isinstance(stored_mapping, dict) else {}
+        workflow_metadata = {}
+        if payload.get("cob"):
+            workflow_metadata["__cob"] = str(payload["cob"])
         catalog = _load_field_catalog(db, context["dataset_type"].upper())
         headers = _table_headers(db, table_id)
-        requested = payload.get("mapping", stored_mapping)
+        raw_rows = _read_workflow_raw_rows(
+            db,
+            session_id=session_id,
+            cedant_code=context["cedant_code"],
+            file_name=context["file_name"],
+            sheet_name=context["sheet_name"],
+            month=int(context["reporting_month"]),
+            year=int(context["reporting_year"]),
+            table_id=table_id,
+        )
+        _, rule_mapping, rule_fields = _suggest_existing_mapping(
+            db,
+            context["cedant_code"],
+            context["dataset_type"].upper(),
+            context["sheet_name"],
+            headers,
+            catalog,
+            context["file_name"],
+        )
+        if context["dataset_type"].upper() == "INFOPACK":
+            default_mapping = _infopack_rule_mapping(
+                headers,
+                catalog,
+                rule_mapping,
+                [{"data": data} for data, _ in raw_rows[:5]],
+            )
+        else:
+            default_mapping = _auto_mapping_for_catalog(
+                headers,
+                context["dataset_type"].upper(),
+                catalog,
+                rule_mapping,
+                rule_fields,
+            )
+        suggested_mapping = {**default_mapping, **rule_mapping}
+        requested = payload.get("mapping", suggested_mapping)
         mapping = _normalize_requested_mapping(
             requested,
             headers,
             catalog,
             context["dataset_type"].upper(),
         )
-        raw_rows = None
         if context["dataset_type"].upper() == "INFOPACK":
-            raw_rows = _read_workflow_raw_rows(
-                db,
-                session_id=session_id,
-                cedant_code=context["cedant_code"],
-                file_name=context["file_name"],
-                sheet_name=context["sheet_name"],
-                month=int(context["reporting_month"]),
-                year=int(context["reporting_year"]),
-                table_id=table_id,
-            )
-            _, rule_mapping, rule_fields = _suggest_existing_mapping(
-                db,
-                context["cedant_code"],
-                "INFOPACK",
-                context["sheet_name"],
-                headers,
-                catalog,
-                context["file_name"],
-            )
             _persist_headerless_loss_ref_as_null(
                 db,
                 table_id,
@@ -5531,7 +4970,7 @@ def confirm_upload_table_mapping(
             )
             if mapping_rule_mismatches:
                 logger.info(
-                    "Creating a source-scoped Infopack mapping version for "
+                    "Creating a shared Infopack mapping version for "
                     "cedant=%s file=%s sheet=%s fields=%s",
                     context["cedant_code"],
                     context["file_name"],
@@ -5557,17 +4996,6 @@ def confirm_upload_table_mapping(
                 detail="Field wajib belum dipetakan: "
                 + ", ".join(labels.get(field, field) for field in missing),
             )
-        if raw_rows is None:
-            raw_rows = _read_workflow_raw_rows(
-                db,
-                session_id=session_id,
-                cedant_code=context["cedant_code"],
-                file_name=context["file_name"],
-                sheet_name=context["sheet_name"],
-                month=int(context["reporting_month"]),
-                year=int(context["reporting_year"]),
-                table_id=table_id,
-            )
         if not raw_rows:
             raise HTTPException(status_code=422, detail="Sheet tidak memiliki raw row untuk diproses.")
 
@@ -5576,7 +5004,7 @@ def confirm_upload_table_mapping(
             db, context, table_id, mapping, catalog
         )
         normalized_rows = []
-        for raw, data, metadata in raw_rows:
+        for data, metadata in raw_rows:
             if table == INFOPACK_TABLE:
                 if _is_infopack_summary_row(data, mapping):
                     continue
@@ -5594,7 +5022,7 @@ def confirm_upload_table_mapping(
                 ]
                 if not any(mapped_values):
                     continue
-                normalized_rows.append((raw, normalized))
+                normalized_rows.append((data, normalized, int(metadata["excel_row"])))
             else:
                 normalized = _build_workflow_cedant_row(data, mapping, context)
                 mapped_values = [
@@ -5605,10 +5033,10 @@ def confirm_upload_table_mapping(
                     continue
                 if not _has_cedant_result_values(normalized):
                     continue
-                normalized_rows.append((raw, normalized))
+                normalized_rows.append((data, normalized, int(metadata["excel_row"])))
 
         has_master_table = _optional_table_exists(db, table)
-        has_upload_jobs = _optional_table_exists(db, "upload_jobs")
+        upload_job = _upload_job_for_context(db, context)
         period_rows_replaced, replace_period = 0, False
         if normalized_rows:
             if table == INFOPACK_TABLE or not has_master_table:
@@ -5633,26 +5061,13 @@ def confirm_upload_table_mapping(
         result_rows_appended = 0
         if table == INFOPACK_TABLE:
             rows_by_index = {
-                int(row["row_index"]): row for _, row in normalized_rows
+                int(row["row_index"]): row for _, row, _ in normalized_rows
             }
             _validate_infopack_rows(rows_by_index, row_numbers_are_excel=True)
-            result_rows = []
-            for raw, normalized in normalized_rows:
-                try:
-                    source_data = json.loads(raw.full_row_data)
-                except (TypeError, json.JSONDecodeError) as exc:
-                    raise HTTPException(
-                        status_code=500,
-                        detail=f"Arsip raw row {raw.id} tidak berisi JSON valid.",
-                    ) from exc
-                metadata = source_data.pop(WORKFLOW_RAW_META_KEY, {})
-                excel_row = metadata.get("excel_row")
-                if excel_row is None:
-                    raise HTTPException(
-                        status_code=422,
-                        detail=f"Nomor baris Excel tidak tersedia pada raw row {raw.id}.",
-                    )
-                result_rows.append((source_data, normalized, int(excel_row)))
+            result_rows = [
+                (source_data, normalized, excel_row)
+                for source_data, normalized, excel_row in normalized_rows
+            ]
             result_table_name, result_rows_appended, result_rows_replaced = _write_cedant_result_rows(
                 db,
                 cedant_code=context["cedant_code"],
@@ -5676,7 +5091,7 @@ def confirm_upload_table_mapping(
             if has_master_table:
                 stats = _write_cedant_rows(
                     db,
-                    [row for _, row in normalized_rows],
+                    [row for _, row, _ in normalized_rows],
                     period_locked=True,
                     upload_batch_id=int(context["batch_id"]),
                 )
@@ -5688,22 +5103,10 @@ def confirm_upload_table_mapping(
                     "updated": 0,
                 }
             result_rows = []
-            for raw, normalized in normalized_rows:
-                try:
-                    source_data = json.loads(raw.full_row_data)
-                except (TypeError, json.JSONDecodeError) as exc:
-                    raise HTTPException(
-                        status_code=500,
-                        detail=f"Arsip raw row {raw.id} tidak berisi JSON valid.",
-                    ) from exc
-                metadata = source_data.pop(WORKFLOW_RAW_META_KEY, {})
-                excel_row = metadata.get("excel_row")
-                if excel_row is None:
-                    raise HTTPException(
-                        status_code=422,
-                        detail=f"Nomor baris Excel tidak tersedia pada raw row {raw.id}.",
-                    )
-                result_rows.append((source_data, normalized, int(excel_row)))
+            result_rows.extend(
+                (source_data, normalized, excel_row)
+                for source_data, normalized, excel_row in normalized_rows
+            )
             result_table_name, result_rows_appended, result_rows_replaced = _write_cedant_result_rows(
                 db,
                 cedant_code=context["cedant_code"],
@@ -5720,28 +5123,16 @@ def confirm_upload_table_mapping(
             if not has_master_table:
                 stats["inserted"] = result_rows_appended
 
-        for raw, normalized in normalized_rows:
-            if table == INFOPACK_TABLE:
-                pk_value = normalized.get("title") or str(normalized.get("row_index") or "")
-            else:
-                pk_value = normalized.get("doc_no") or ""
-            raw.primary_key_value = str(pk_value)[:500] or None
-
         db.execute(
             text(
                 f"UPDATE {webos_table('upload_table')} "
                 "SET mapping_version = :mapping_version, "
-                "applied_mapping = CAST(:applied_mapping AS jsonb), "
                 "confirmed_at = CURRENT_TIMESTAMP, confirmed_by = :confirmed_by, "
                 "status = 'ready', error_message = NULL "
                 "WHERE table_id = :table_id"
             ),
             {
                 "mapping_version": version,
-                "applied_mapping": json.dumps(
-                    {"mapping": mapping, **workflow_metadata},
-                    ensure_ascii=False,
-                ),
                 "confirmed_by": session_id,
                 "table_id": table_id,
             },
@@ -5761,17 +5152,11 @@ def confirm_upload_table_mapping(
             ),
             {"status": batch_status, "batch_id": context["batch_id"]},
         )
-        raw_job_id = next(
-            (metadata.get("job_id") for _, _, metadata in raw_rows if metadata.get("job_id")),
-            workflow_metadata.get("__job_id"),
-        )
-        if has_upload_jobs and raw_job_id:
-            job = db.get(UploadJob, int(raw_job_id))
-            if job:
-                job.rows_appended = (job.rows_appended or 0) + stats["inserted"]
-                job.rows_skipped = (job.rows_skipped or 0) + stats["skipped"]
-                if not remaining:
-                    job.status = "done"
+        if upload_job:
+            upload_job.rows_appended = (upload_job.rows_appended or 0) + stats["inserted"]
+            upload_job.rows_skipped = (upload_job.rows_skipped or 0) + stats["skipped"]
+            if not remaining:
+                upload_job.status = "done"
         db.commit()
         return {
             "batch_id": context["batch_id"],
@@ -5891,18 +5276,9 @@ def skip_upload_table(
             {"status": batch_status, "batch_id": context["batch_id"]},
         )
 
-        stored_mapping = context.get("applied_mapping") or {}
-        if isinstance(stored_mapping, str):
-            stored_mapping = json.loads(stored_mapping)
-        job_id = (
-            stored_mapping.get("__job_id")
-            if isinstance(stored_mapping, dict)
-            else None
-        )
-        if _optional_table_exists(db, "upload_jobs") and job_id and not remaining:
-            job = db.get(UploadJob, int(job_id))
-            if job:
-                job.status = "done"
+        upload_job = _upload_job_for_context(db, context)
+        if upload_job and not remaining:
+            upload_job.status = "done"
 
         db.commit()
         return {
@@ -6260,7 +5636,7 @@ def get_scanned_headers(
                 "COALESCE(NULLIF(BTRIM(c.cedant_name), ''), ub.cedant_code) AS cedant_name, "
                 "UPPER(COALESCE(NULLIF(BTRIM(hl.dataset_type), ''), ub.dataset_type)) AS dataset_type, "
                 "ub.reporting_month, ub.reporting_year, ub.file_name, ut.sheet_name, "
-                "ut.applied_mapping, ub.uploaded_at, hl.original_header "
+                "ut.mapping_version, ub.uploaded_at, hl.original_header "
                 f"FROM {webos_table('header_library')} hl "
                 f"JOIN {webos_table('upload_table')} ut ON ut.table_id = hl.table_id "
                 f"JOIN {webos_table('upload_batch')} ub ON ub.batch_id = ut.batch_id "
@@ -6284,7 +5660,13 @@ def get_scanned_headers(
             tid = int(row["table_id"])
             entry = grouped.get(tid)
             if entry is None:
-                applied = _applied_mapping_object(row.get("applied_mapping"))
+                _, applied = _load_confirmed_upload_mapping(
+                    db,
+                    str(row.get("cedant_code") or ""),
+                    str(row.get("dataset_type") or ""),
+                    str(row.get("sheet_name") or ""),
+                    table_id=tid,
+                )
                 entry = {
                     "id": tid,
                     "job_id": int(row["batch_id"]),
@@ -6514,6 +5896,131 @@ def _first_mapping_col_by_field(
         if field_name and field_name not in mapping:
             mapping[field_name] = str(row["header_name"])
     return mapping
+
+
+def _raw_cell_lookups_for_master_rows(
+    db: Session,
+    master_rows: list[dict],
+    *,
+    is_infopack: bool,
+) -> tuple[dict[tuple, dict], dict[tuple, dict], list[str]]:
+    primary_keys = {
+        str(
+            (row.get("title") if is_infopack else row.get("doc_no")) or ""
+        ).strip()
+        for row in master_rows
+        if (row.get("title") if is_infopack else row.get("doc_no"))
+    }
+    batch_ids = {
+        int(row["upload_batch_id"])
+        for row in master_rows
+        if row.get("upload_batch_id") is not None
+    }
+    if not primary_keys or not batch_ids:
+        return {}, {}, []
+
+    cedant_codes = {
+        str(row.get("cedant_code") or "")
+        for row in master_rows
+        if row.get("cedant_code")
+    }
+    mapping_by_cedant = {
+        cedant_code: _first_mapping_col_by_field(
+            db,
+            cedant_code=cedant_code,
+            is_infopack=is_infopack,
+        )
+        for cedant_code in cedant_codes
+    }
+    key_fields = (
+        ("loss_ref", "insured", "title", "doc_no")
+        if is_infopack
+        else ("loss_ref", "doc_no")
+    )
+    key_headers = {
+        mapping.get(field_name)
+        for mapping in mapping_by_cedant.values()
+        for field_name in key_fields
+        if mapping.get(field_name)
+    }
+    if not key_headers:
+        return {}, {}, []
+
+    cell_rows = db.execute(
+        text(
+            "WITH matching_rows AS ("
+            "SELECT DISTINCT r.table_id, r.row_number "
+            f"FROM {webos_table('raw_rows')} r "
+            f"JOIN {webos_table('header_library')} h "
+            "ON h.table_id = r.table_id "
+            "AND h.source_column_index = r.source_column_index "
+            f"JOIN {webos_table('upload_table')} u ON u.table_id = r.table_id "
+            "WHERE u.batch_id = ANY(:batch_ids) "
+            "AND CAST(r.cell_value AS TEXT) = ANY(:primary_keys) "
+            "AND h.original_header = ANY(:key_headers)"
+            ") "
+            "SELECT u.batch_id, r.table_id, r.cedant_code, u.sheet_name, "
+            "r.row_number, r.source_column_index, r.cell_value, "
+            "COALESCE(NULLIF(BTRIM(h.original_header), ''), "
+            "'Unnamed: ' || (r.source_column_index - 1)::text) AS header_name "
+            f"FROM {webos_table('raw_rows')} r "
+            f"JOIN matching_rows m "
+            "ON m.table_id = r.table_id AND m.row_number = r.row_number "
+            f"JOIN {webos_table('header_library')} h "
+            "ON h.table_id = r.table_id "
+            "AND h.source_column_index = r.source_column_index "
+            f"JOIN {webos_table('upload_table')} u ON u.table_id = r.table_id "
+            "ORDER BY u.batch_id DESC, r.table_id, r.row_number, r.source_column_index"
+        ),
+        {
+            "batch_ids": list(batch_ids),
+            "primary_keys": list(primary_keys),
+            "key_headers": list(key_headers),
+        },
+    ).mappings().all()
+
+    grouped: dict[tuple, dict] = {}
+    headers: list[str] = []
+    seen_headers: set[str] = set()
+    for cell in cell_rows:
+        header_name = str(cell["header_name"])
+        if header_name not in seen_headers:
+            seen_headers.add(header_name)
+            headers.append(header_name)
+        group_key = (
+            int(cell["batch_id"]),
+            int(cell["table_id"]),
+            str(cell["cedant_code"] or ""),
+            str(cell["sheet_name"] or ""),
+            int(cell["row_number"]),
+        )
+        value = cell.get("cell_value")
+        grouped.setdefault(group_key, {})[header_name] = (
+            "" if value is None else str(value)
+        )
+
+    raw_lookup: dict[tuple, dict] = {}
+    raw_lookup_by_excel_row: dict[tuple, dict] = {}
+    for (_, _, cedant_code, sheet_name, row_number), data in grouped.items():
+        mapping = mapping_by_cedant.get(cedant_code, {})
+        primary_key = next(
+            (
+                str(data.get(mapping[field_name]) or "").strip()
+                for field_name in key_fields
+                if mapping.get(field_name)
+                and str(data.get(mapping[field_name]) or "").strip() in primary_keys
+            ),
+            "",
+        )
+        if not primary_key:
+            continue
+        raw_lookup.setdefault((cedant_code, primary_key, sheet_name), data)
+        raw_lookup.setdefault((cedant_code, primary_key), data)
+        raw_lookup_by_excel_row.setdefault(
+            (cedant_code, row_number, sheet_name),
+            data,
+        )
+    return raw_lookup, raw_lookup_by_excel_row, headers
 
 
 def _read_master_data_from_result_tables(
@@ -6818,14 +6325,14 @@ def get_master_data(
         {**params, "lim": limit, "off": skip},
     ).mappings().all()
 
-    # ── Perkaya dengan full_row_data (seluruh kolom Excel asli) dari master_raw_rows ──
+    # ── Perkaya hasil dengan nilai sumber yang disusun kembali dari raw cells ──
     raw_lookup: dict[tuple, dict] = {}
     raw_lookup_by_excel_row: dict[tuple, dict] = {}
     scanned_headers: list[str] = []
     seen_hdrs: set[str] = set()
 
     try:
-        # Ambil header dari scanned schemas; isi baris lengkap diambil dari master_raw_rows.
+        # Header ditampilkan dari hasil scan; nilai sumber dibaca dari webos_raw_rows.
         schema_q = db.query(ScannedSchema).filter(
             ScannedSchema.tipe_data == ("Infopack" if is_infopack else "OS Cedant")
         )
@@ -6837,46 +6344,19 @@ def get_master_data(
                     seen_hdrs.add(h)
                     scanned_headers.append(h)
 
-        pks = [
-            str((r.get("title") if is_infopack else r.get("doc_no")) or "").strip()
-            for r in rows
-            if (r.get("title") if is_infopack else r.get("doc_no"))
-        ]
-        if pks:
-            raw_matches = (
-                db.query(MasterRawRow)
-                .filter(
-                    MasterRawRow.target_table == table,
-                    MasterRawRow.primary_key_value.in_(pks),
-                )
-                .order_by(MasterRawRow.id.desc())
-                .all()
+        raw_lookup, raw_lookup_by_excel_row, raw_headers = (
+            _raw_cell_lookups_for_master_rows(
+                db,
+                rows,
+                is_infopack=is_infopack,
             )
-            for rm in raw_matches:
-                key_specific = (rm.cedant_code or "", rm.primary_key_value or "", rm.sheet_name or "")
-                key_fallback = (rm.cedant_code or "", rm.primary_key_value or "")
-                try:
-                    parsed_full = json.loads(rm.full_row_data) if rm.full_row_data else {}
-                except Exception:
-                    parsed_full = {}
-                if parsed_full:
-                    raw_metadata = parsed_full.pop(WORKFLOW_RAW_META_KEY, {})
-                    for h in parsed_full.keys():
-                        if h and h not in seen_hdrs:
-                            seen_hdrs.add(h)
-                            scanned_headers.append(h)
-                    if key_specific not in raw_lookup:
-                        raw_lookup[key_specific] = parsed_full
-                    if key_fallback not in raw_lookup:
-                        raw_lookup[key_fallback] = parsed_full
-                    excel_row = raw_metadata.get("excel_row")
-                    if excel_row is not None:
-                        raw_lookup_by_excel_row.setdefault(
-                            (rm.cedant_code or "", int(excel_row), rm.sheet_name or ""),
-                            parsed_full,
-                        )
+        )
+        for header in raw_headers:
+            if header and header not in seen_hdrs:
+                seen_hdrs.add(header)
+                scanned_headers.append(header)
     except Exception as e:
-        logger.warning("Could not enrich rows from master_raw_rows: %s", e)
+        logger.warning("Could not enrich rows from webos_raw_rows: %s", e)
 
     result_rows = []
     for r in rows:
@@ -7122,32 +6602,63 @@ def _library_pending_sheets(
     requested_jobs = set(job_ids)
     rows = db.execute(
         text(
-            "SELECT (t.applied_mapping->>'__job_id')::integer AS job_id, "
+            "SELECT b.batch_id, b.cedant_code, c.cedant_name, b.dataset_type, "
+            "b.file_name, b.reporting_month, b.reporting_year, b.uploaded_at, "
             "t.table_id, t.sheet_name, t.error_message "
             f"FROM {webos_table('upload_table')} t "
             f"JOIN {webos_table('upload_batch')} b ON b.batch_id = t.batch_id "
+            f"LEFT JOIN {webos_table('oscedant_code')} c ON c.cedant_code = b.cedant_code "
             "WHERE b.uploaded_by = :session_id "
             "AND t.status = 'needs_review' "
-            "AND t.applied_mapping->>'__job_id' = ANY(CAST(:job_ids AS text[])) "
             "ORDER BY b.batch_id DESC, t.sheet_index"
         ),
-        {
-            "session_id": session_id,
-            "job_ids": [str(job_id) for job_id in job_ids],
-        },
+        {"session_id": session_id},
     ).mappings()
-    grouped: dict[int, list[dict]] = defaultdict(list)
-    for row in rows:
-        job_id = int(row["job_id"])
-        if job_id not in requested_jobs:
-            continue
-        grouped[job_id].append(
-            {
-                "table_id": int(row["table_id"]),
-                "sheet_name": row["sheet_name"],
-                "error_message": row["error_message"],
-            }
+    jobs = (
+        db.query(UploadJob)
+        .filter(
+            UploadJob.id.in_(requested_jobs),
+            UploadJob.session_id == session_id,
         )
+        .all()
+    )
+    grouped: dict[int, list[dict]] = defaultdict(list)
+    for job in jobs:
+        job_type = (
+            "INFOPACK"
+            if _normalize_field_name(job.tipe_data) in {"infopack", "info_pack"}
+            else "OS CEDANT"
+        )
+        candidates = [
+            row
+            for row in rows
+            if str(row.get("file_name") or "").casefold()
+            == str(job.file_name or "").casefold()
+            and int(row.get("reporting_month") or 0) == int(job.bulan or 0)
+            and int(row.get("reporting_year") or 0) == int(job.tahun or 0)
+            and str(row.get("dataset_type") or "").strip().upper() == job_type
+        ]
+        if not candidates:
+            continue
+        batch_timestamp = min(
+            candidates,
+            key=lambda row: (
+                abs((row["uploaded_at"] - job.created_at).total_seconds())
+                if row.get("uploaded_at") is not None and job.created_at is not None
+                else float("inf"),
+                -int(row["batch_id"]),
+            ),
+        )["batch_id"]
+        for row in candidates:
+            if int(row["batch_id"]) != int(batch_timestamp):
+                continue
+            grouped[int(job.id)].append(
+                {
+                    "table_id": int(row["table_id"]),
+                    "sheet_name": row["sheet_name"],
+                    "error_message": row["error_message"],
+                }
+            )
     return dict(grouped)
 
 
@@ -7203,6 +6714,13 @@ def delete_activity_log_file(
                 ).rowcount or 0
         if table_ids:
             db.execute(
+                text(
+                    f"DELETE FROM {webos_table('raw_rows')} "
+                    "WHERE table_id = ANY(:table_ids)"
+                ),
+                {"table_ids": [int(t) for t in table_ids]},
+            )
+            db.execute(
                 text(f"DELETE FROM {webos_table('header_library')} WHERE table_id = ANY(:table_ids)"),
                 {"table_ids": [int(t) for t in table_ids]},
             )
@@ -7210,13 +6728,6 @@ def delete_activity_log_file(
             text(f"DELETE FROM {webos_table('upload_table')} WHERE batch_id = :batch_id"),
             {"batch_id": job_id},
         )
-        db.query(MasterRawRow).filter(
-            MasterRawRow.session_id == session_id,
-            MasterRawRow.cedant_code == batch["cedant_code"],
-            MasterRawRow.file_name == batch["file_name"],
-            MasterRawRow.month == batch["reporting_month"],
-            MasterRawRow.year == batch["reporting_year"],
-        ).delete(synchronize_session=False)
         db.execute(
             text(f"DELETE FROM {webos_table('upload_batch')} WHERE batch_id = :batch_id"),
             {"batch_id": job_id},
@@ -7245,9 +6756,37 @@ def delete_activity_log_file(
 
     try:
         db.query(ScannedSchema).filter(ScannedSchema.job_id == job_id).delete(synchronize_session=False)
-        db.query(MasterRawRow).filter(MasterRawRow.job_id == job_id).delete(synchronize_session=False)
+        batch_ids = db.execute(
+            text(
+                f"SELECT batch_id FROM {webos_table('upload_batch')} "
+                "WHERE uploaded_by = :session_id AND file_name = :file_name "
+                "AND reporting_month = :month AND reporting_year = :year"
+            ),
+            {
+                "session_id": session_id,
+                "file_name": job.file_name,
+                "month": int(job.bulan),
+                "year": int(job.tahun),
+            },
+        ).scalars().all()
+        if batch_ids:
+            table_ids = db.execute(
+                text(
+                    f"SELECT table_id FROM {webos_table('upload_table')} "
+                    "WHERE batch_id = ANY(:batch_ids)"
+                ),
+                {"batch_ids": [int(batch_id) for batch_id in batch_ids]},
+            ).scalars().all()
+            if table_ids:
+                db.execute(
+                    text(
+                        f"DELETE FROM {webos_table('raw_rows')} "
+                        "WHERE table_id = ANY(:table_ids)"
+                    ),
+                    {"table_ids": [int(table_id) for table_id in table_ids]},
+                )
     except Exception as e:
-        logger.warning("Could not delete ScannedSchema / MasterRawRow for job %s: %s", job_id, e)
+        logger.warning("Could not delete upload archive for job %s: %s", job_id, e)
 
     db.delete(job)
     db.commit()

@@ -1,15 +1,24 @@
 import unittest
+from datetime import datetime
 from datetime import date
 from decimal import Decimal
+from io import BytesIO
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from fastapi import HTTPException
+from openpyxl import Workbook
 
+from app.services.excel_service import iter_ingest_excel_raw_sheets
 from app.routers.master import (
     _auto_mapping_for_catalog,
     _auto_confirm_mapped_sheets,
     _auto_match_headers_for_sheet,
     _build_workflow_cedant_row,
+    _build_raw_cell_rows,
+    _insert_raw_cell_rows,
+    _read_workflow_raw_rows,
+    _raw_cell_lookups_for_master_rows,
     _build_os_mapping_profiles,
     _cedant_result_table_name,
     _delete_cedant_result_period,
@@ -264,21 +273,26 @@ class LibraryPendingSheetsTests(unittest.TestCase):
                 return self
 
             def all(self):
+                uploaded_at = datetime(2026, 12, 4, 3, 0)
                 return [
                     {
-                        "job_id": 12,
+                        "batch_id": 31,
+                        "dataset_type": "OS CEDANT",
+                        "file_name": "claims.xlsx",
+                        "reporting_month": 12,
+                        "reporting_year": 2026,
+                        "uploaded_at": uploaded_at,
                         "table_id": 121,
                         "sheet_name": "Claims",
                         "error_message": None,
                     },
                     {
-                        "job_id": 99,
-                        "table_id": 991,
-                        "sheet_name": "Other session",
-                        "error_message": None,
-                    },
-                    {
-                        "job_id": 12,
+                        "batch_id": 31,
+                        "dataset_type": "OS CEDANT",
+                        "file_name": "claims.xlsx",
+                        "reporting_month": 12,
+                        "reporting_year": 2026,
+                        "uploaded_at": uploaded_at,
                         "table_id": 122,
                         "sheet_name": "Summary",
                         "error_message": "Mapping belum lengkap",
@@ -292,6 +306,26 @@ class LibraryPendingSheetsTests(unittest.TestCase):
             def execute(self, query, params):
                 self.params = params
                 return FakeRows()
+
+            def query(self, model):
+                self.model = model
+                return self
+
+            def filter(self, *conditions):
+                return self
+
+            def all(self):
+                return [
+                    SimpleNamespace(
+                        id=12,
+                        session_id="session-1",
+                        file_name="claims.xlsx",
+                        bulan="12",
+                        tahun="2026",
+                        tipe_data="OS Cedant",
+                        created_at=datetime(2026, 12, 4, 3, 0),
+                    )
+                ]
 
         database = FakeDatabase()
         result = _library_pending_sheets(database, "session-1", [12])
@@ -323,7 +357,6 @@ class UploadTableSkipTests(unittest.TestCase):
             "batch_id": 7,
             "table_status": "needs_review",
             "batch_status": "needs_review",
-            "applied_mapping": {"mapping": {}, "__job_id": 3},
         }
 
         class FakeResult:
@@ -374,7 +407,11 @@ class UploadTableSkipTests(unittest.TestCase):
 
         database = FakeDatabase()
 
-        result = skip_upload_table(12, database, "session-1")
+        with patch(
+            "app.routers.master._upload_job_for_context",
+            return_value=database.job,
+        ):
+            result = skip_upload_table(12, database, "session-1")
 
         self.assertEqual(result["status"], "skipped")
         self.assertEqual(result["batch_status"], "ready")
@@ -403,6 +440,257 @@ class MasterRawRowLookupKeyTests(unittest.TestCase):
         )
 
         self.assertEqual(raw_rows[key]["source"], "February upload")
+
+
+class RawCellStorageTests(unittest.TestCase):
+    def test_builds_cell_type_and_null_for_blank_cells(self):
+        cells = _build_raw_cell_rows(
+            102,
+            "LC011",
+            ["Count", "Empty"],
+            [
+                {
+                    "excel_row": 2,
+                    "data": {"Count": "4", "Empty": ""},
+                    "cell_types": {"Count": "number", "Empty": "blank"},
+                }
+            ],
+        )
+
+        self.assertEqual(
+            [(cell["cell_value"], cell["cell_type"]) for cell in cells],
+            [("4", "number"), (None, "blank")],
+        )
+
+    def test_excel_ingestion_preserves_cell_types_for_raw_storage(self):
+        workbook = Workbook()
+        worksheet = workbook.active
+        worksheet.title = "Claims"
+        worksheet.append(["Claim", "Amount", "Date"])
+        worksheet.append(["C-1", 10.5, datetime(2026, 12, 4)])
+        content = BytesIO()
+        workbook.save(content)
+
+        _, parsed = next(
+            iter_ingest_excel_raw_sheets(content.getvalue(), ["Claims"])
+        )
+
+        self.assertEqual(
+            parsed["rows"][0]["cell_types"],
+            {"Claim": "text", "Amount": "number", "Date": "date"},
+        )
+
+    def test_builds_one_cell_record_per_column_and_numbers_rows_per_sheet(self):
+        cells = _build_raw_cell_rows(
+            102,
+            "LC011",
+            ["No", "Claim", "Insured"],
+            [
+                {
+                    "excel_row": 6,
+                    "data": {"No": "1", "Claim": "012_2019", "Insured": "PLN"},
+                },
+                {
+                    "excel_row": 7,
+                    "data": {"No": "2", "Claim": "013_2019", "Insured": "PLN"},
+                },
+                {
+                    "excel_row": 9,
+                    "data": {"No": "3", "Claim": "017_2019", "Insured": "PLN"},
+                },
+            ],
+        )
+
+        self.assertEqual(len(cells), 9)
+        self.assertEqual(
+            [(cell["row_number"], cell["source_column_index"], cell["cell_value"])
+             for cell in cells],
+            [
+                (1, 1, "1"), (1, 2, "012_2019"), (1, 3, "PLN"),
+                (2, 1, "2"), (2, 2, "013_2019"), (2, 3, "PLN"),
+                (4, 1, "3"), (4, 2, "017_2019"), (4, 3, "PLN"),
+            ],
+        )
+        self.assertTrue(all(cell["table_id"] == 102 for cell in cells))
+        self.assertTrue(all(cell["cedant_code"] == "LC011" for cell in cells))
+
+    def test_inserts_per_cell_rows_into_webos_raw_rows(self):
+        class FakeDatabase:
+            def __init__(self):
+                self.executed = []
+
+            def execute(self, query, parameters=None):
+                self.executed.append((str(query), parameters))
+
+        database = FakeDatabase()
+        _insert_raw_cell_rows(
+            database,
+            102,
+            "LC011",
+            ["No", "Claim"],
+            [{"excel_row": 8, "data": {"No": "1", "Claim": "CLM-1"}}],
+        )
+
+        self.assertIn("webos_raw_rows", database.executed[0][0])
+        self.assertNotIn("full_row_data", database.executed[0][0])
+        self.assertEqual(database.executed[0][1]["table_id_0"], 102)
+        self.assertEqual(database.executed[0][1]["cedant_code_0"], "LC011")
+        self.assertEqual(database.executed[0][1]["row_number_0"], 1)
+        self.assertEqual(database.executed[0][1]["source_column_index_0"], 1)
+        self.assertEqual(database.executed[0][1]["cell_value_0"], "1")
+        self.assertEqual(database.executed[0][1]["cell_type_0"], "text")
+        self.assertEqual(database.executed[0][1]["source_column_index_1"], 2)
+        self.assertEqual(database.executed[0][1]["cell_value_1"], "CLM-1")
+
+    def test_bulk_raw_cell_insert_splits_at_safe_batch_size(self):
+        class FakeDatabase:
+            def __init__(self):
+                self.executed = []
+
+            def execute(self, query, parameters=None):
+                self.executed.append((str(query), parameters))
+
+        database = FakeDatabase()
+        source_rows = [
+            {"excel_row": row_number + 1, "data": {"Value": str(row_number)}}
+            for row_number in range(1001)
+        ]
+
+        _insert_raw_cell_rows(database, 102, "LC011", ["Value"], source_rows)
+
+        self.assertEqual(len(database.executed), 2)
+        self.assertEqual(len(database.executed[0][1]), 6000)
+        self.assertEqual(len(database.executed[1][1]), 6)
+        self.assertIn("), (", database.executed[0][0])
+        self.assertEqual(database.executed[1][1]["cell_value_0"], "1000")
+
+    def test_reads_rows_by_joining_source_column_indexes_to_header_library(self):
+        class FakeRows:
+            def mappings(self):
+                return self
+
+            def all(self):
+                return [
+                    {
+                        "row_number": 1,
+                        "source_column_index": 1,
+                        "cell_value": "1",
+                        "header_name": "No",
+                    },
+                    {
+                        "row_number": 1,
+                        "source_column_index": 2,
+                        "cell_value": "CLM-1",
+                        "header_name": "Claim",
+                    },
+                    {
+                        "row_number": 2,
+                        "source_column_index": 1,
+                        "cell_value": "2",
+                        "header_name": "No",
+                    },
+                    {
+                        "row_number": 2,
+                        "source_column_index": 2,
+                        "cell_value": "CLM-2",
+                        "header_name": "Claim",
+                    },
+                ]
+
+        class FakeDatabase:
+            def execute(self, query, parameters):
+                self.query = str(query)
+                self.parameters = parameters
+                return FakeRows()
+
+        database = FakeDatabase()
+        rows = _read_workflow_raw_rows(
+            database,
+            session_id="session-1",
+            cedant_code="LC011",
+            file_name="claims.xlsx",
+            sheet_name="Claims",
+            month=12,
+            year=2025,
+            table_id=102,
+        )
+
+        self.assertEqual(
+            rows,
+            [
+                ({"No": "1", "Claim": "CLM-1"}, {"excel_row": 1}),
+                ({"No": "2", "Claim": "CLM-2"}, {"excel_row": 2}),
+            ],
+        )
+        self.assertIn("webos_raw_rows", database.query)
+        self.assertIn("header_library", database.query)
+        self.assertIn("source_column_index", database.query)
+        self.assertEqual(database.parameters["table_id"], 102)
+
+    def test_builds_master_lookup_from_cells_linked_by_upload_and_header(self):
+        class FakeRows:
+            def mappings(self):
+                return self
+
+            def all(self):
+                return [
+                    {
+                        "batch_id": 88,
+                        "table_id": 102,
+                        "cedant_code": "LC011",
+                        "sheet_name": "Claims",
+                        "row_number": 1,
+                        "source_column_index": 1,
+                        "cell_value": "CLM-1",
+                        "header_name": "Claim",
+                    },
+                    {
+                        "batch_id": 88,
+                        "table_id": 102,
+                        "cedant_code": "LC011",
+                        "sheet_name": "Claims",
+                        "row_number": 1,
+                        "source_column_index": 2,
+                        "cell_value": "Insured Co",
+                        "header_name": "Insured",
+                    },
+                ]
+
+        class FakeDatabase:
+            def execute(self, query, parameters):
+                self.query = str(query)
+                self.parameters = parameters
+                return FakeRows()
+
+        database = FakeDatabase()
+        with patch(
+            "app.routers.master._first_mapping_col_by_field",
+            return_value={"doc_no": "Claim"},
+        ):
+            by_key, by_row, headers = _raw_cell_lookups_for_master_rows(
+                database,
+                [
+                    {
+                        "cedant_code": "LC011",
+                        "doc_no": "CLM-1",
+                        "upload_batch_id": 88,
+                        "sheet_name": "Claims",
+                    }
+                ],
+                is_infopack=False,
+            )
+
+        self.assertEqual(
+            by_key[("LC011", "CLM-1", "Claims")],
+            {"Claim": "CLM-1", "Insured": "Insured Co"},
+        )
+        self.assertEqual(
+            by_row[("LC011", 1, "Claims")],
+            {"Claim": "CLM-1", "Insured": "Insured Co"},
+        )
+        self.assertEqual(headers, ["Claim", "Insured"])
+        self.assertIn("webos_raw_rows", database.query)
+        self.assertEqual(database.parameters["batch_ids"], [88])
 
 
 class RawPrimaryKeyTests(unittest.TestCase):
@@ -1157,7 +1445,7 @@ class CedantMappingProfileTests(unittest.TestCase):
 
         self.assertEqual(result, {"loss_ref": "Claim No."})
 
-    def test_infopack_mapping_loader_selects_active_source_for_file_and_sheet(self):
+    def test_infopack_mapping_loader_uses_latest_global_mapping_version(self):
         source_rows = [
             {
                 "excel_name": "Proportional Claim",
@@ -1225,7 +1513,7 @@ class CedantMappingProfileTests(unittest.TestCase):
                 True,
                 "InfoPack_XOL_2024.xlsx",
             ),
-            {"loss_ref": "XOL 2024 Claim"},
+            {"loss_ref": "XOL 2025 Claim"},
         )
         self.assertEqual(
             _load_column_mapping(
@@ -1245,9 +1533,9 @@ class CedantMappingProfileTests(unittest.TestCase):
                 True,
                 "InfoPack_Proportional.xlsx",
             ),
-            {"loss_ref": "Proportional Claim"},
+            {"loss_ref": "XOL 2025 Claim"},
         )
-        ambiguous_rows = [
+        later_version_rows = [
             {
                 "excel_name": "Old Claim",
                 "field_name": "loss_ref",
@@ -1279,7 +1567,7 @@ class CedantMappingProfileTests(unittest.TestCase):
         class AmbiguousDatabase:
             def execute(self, query, *_args, **_kwargs):
                 if "master_mapping_column_infopack" in str(query):
-                    return FakeResult(ambiguous_rows)
+                    return FakeResult(later_version_rows)
                 return FakeResult([])
 
         self.assertEqual(
@@ -1290,7 +1578,7 @@ class CedantMappingProfileTests(unittest.TestCase):
                 True,
                 "Renamed_InfoPack.xlsx",
             ),
-            {},
+            {"loss_ref": "XOL Claim"},
         )
 
     def test_add_infopack_mapping_version_inserts_into_dedicated_table(self):
@@ -1530,7 +1818,7 @@ class CedantMappingProfileTests(unittest.TestCase):
             {"doc_no": "PLA No.", "dol": "Date of / Loss"},
         )
 
-    def test_mapping_version_profiles_keep_each_sheet_and_version(self):
+    def test_mapping_version_profiles_keep_versions_with_global_scope(self):
         rows = [
             {
                 "cedant_code": "LC011",
@@ -1553,9 +1841,10 @@ class CedantMappingProfileTests(unittest.TestCase):
         self.assertEqual([profile["mappingVersion"] for profile in profiles], [1, 2])
         self.assertEqual(profiles[0]["mapping"]["doc_no"], "DocNo")
         self.assertEqual(profiles[1]["mapping"]["doc_no"], "RefNo")
-        self.assertEqual(profiles[0]["sheetNames"], ["Claims"])
+        self.assertEqual(profiles[0]["sheetNames"], [])
+        self.assertEqual(profiles[0]["sheetMet"], "All sheets")
 
-    def test_infopack_profiles_use_source_table_sheet_names(self):
+    def test_infopack_profiles_use_global_scope(self):
         rows = [
             {
                 "cedant_code": "LB003",
@@ -1578,7 +1867,8 @@ class CedantMappingProfileTests(unittest.TestCase):
         profiles = _build_mapping_version_profiles(rows)
 
         self.assertEqual(len(profiles), 1)
-        self.assertEqual(profiles[0]["sheetNames"], ["LIST BIG LOSS"])
+        self.assertEqual(profiles[0]["sheetNames"], [])
+        self.assertEqual(profiles[0]["sheetMet"], "All sheets")
 
     def test_manual_mapping_accepts_catalog_alias_and_rejects_unknown_fields(self):
         catalog = [
@@ -1635,6 +1925,7 @@ class CedantMappingProfileTests(unittest.TestCase):
         class FakeDatabase:
             def __init__(self):
                 self.inserted = []
+                self.insert_sql = ""
                 self.committed = False
                 self.rolled_back = False
 
@@ -1649,6 +1940,7 @@ class CedantMappingProfileTests(unittest.TestCase):
                 if "SELECT MAX(t.mapping_version)" in query_text:
                     return FakeResult(scalar_value=6)
                 if "INSERT INTO public.webos_master_mapping_column_cedant" in query_text:
+                    self.insert_sql = query_text
                     self.inserted.extend(parameters)
                 return FakeResult()
 
@@ -1679,10 +1971,8 @@ class CedantMappingProfileTests(unittest.TestCase):
             {row["field_id"] for row in database.inserted},
             {41, 42},
         )
-        self.assertEqual(
-            {row["argument"] for row in database.inserted},
-            {'{"sheet_names": ["Claims"]}'},
-        )
+        self.assertNotIn("argument", database.insert_sql)
+        self.assertEqual(result["sheet_names"], [])
         self.assertTrue(database.committed)
         self.assertFalse(database.rolled_back)
 
@@ -1803,7 +2093,7 @@ class MasterDataFilteringTests(unittest.TestCase):
             self.assertIn(field, parameters)
             self.assertIn(f":{field}", query)
 
-    def test_profiles_choose_one_complete_version_per_sheet_without_merging_old_rules(self):
+    def test_profiles_keep_mapping_versions_global_per_cedant(self):
         def rule(version, field, header, sheet):
             return {
                 "dataset_type": "OS CEDANT",
@@ -1830,12 +2120,12 @@ class MasterDataFilteringTests(unittest.TestCase):
 
         profiles = _build_os_mapping_profiles(rows)
 
-        claims = next(profile for profile in profiles if profile["sheetNames"] == ["Claims"])
-        legacy = next(profile for profile in profiles if profile["sheetNames"] == ["Legacy"])
-        self.assertEqual(claims["mappingVersion"], 2)
-        self.assertEqual(claims["mapping"], {"doc_no": "New Ref", "outstanding": "New OS"})
-        self.assertEqual(legacy["mappingVersion"], 1)
-        self.assertEqual(legacy["mapping"]["currency"], "Old Currency")
+        latest = next(profile for profile in profiles if profile["mappingVersion"] == 2)
+        previous = next(profile for profile in profiles if profile["mappingVersion"] == 1)
+        self.assertEqual(latest["sheetNames"], [])
+        self.assertEqual(latest["mapping"], {"doc_no": "New Ref", "outstanding": "New OS"})
+        self.assertEqual(previous["mappingVersion"], 1)
+        self.assertEqual(previous["mapping"]["currency"], "Old Currency")
 
     def test_column_mapping_loads_a_single_applicable_version(self):
         class FakeResult:
@@ -1878,7 +2168,7 @@ class MasterDataFilteringTests(unittest.TestCase):
             {"doc_no": "New Ref", "outstanding": "New OS"},
         )
 
-    def test_column_mapping_falls_back_to_confirmed_upload_history(self):
+    def test_column_mapping_falls_back_to_confirmed_sql_mapping_rows(self):
         class FakeResult:
             def __init__(self, rows):
                 self.rows = rows
@@ -1891,22 +2181,26 @@ class MasterDataFilteringTests(unittest.TestCase):
 
         class FakeDatabase:
             def execute(self, query, *_args, **_kwargs):
+                if "FROM public.webos_upload_table" in str(query):
+                    return FakeResult(
+                        [
+                            {
+                                "table_id": 8,
+                                "mapping_version": 2,
+                                "field_name": field,
+                                "header_name": header,
+                                "column_index": None,
+                            }
+                            for field, header in (
+                                ("loss_ref", "Claim Ref"),
+                                ("outstanding", "OS Amount"),
+                                ("dol", "Loss Date"),
+                            )
+                        ]
+                    )
                 if "master_mapping_column" in str(query):
                     return FakeResult([])
-                return FakeResult(
-                    [
-                        {
-                            "mapping_version": 2,
-                            "applied_mapping": {
-                                "mapping": {
-                                    "loss_ref": "Claim Ref",
-                                    "outstanding": "OS Amount",
-                                    "dol": "Loss Date",
-                                }
-                            },
-                        }
-                    ]
-                )
+                return FakeResult([])
 
         self.assertEqual(
             _load_column_mapping(FakeDatabase(), "LC011", "Claims", False),

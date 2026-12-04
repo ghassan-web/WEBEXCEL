@@ -74,7 +74,7 @@ const FAQS = [
   },
   {
     q: "Bagaimana jika satu perusahaan asuransi (seperti SOMPO) memiliki beberapa format sheet?",
-    a: "Aturan mapping dibedakan berdasarkan daftar sheet pada kolom argument (misalnya FAC OUT, CLAIM / AEGS, atau OS, D/I). Jika daftar sheet pada aturan dikosongkan, aturan mapping tersebut berlaku sebagai fallback untuk semua sheet.",
+    a: "Mapping disimpan per cedant dan dataset. Dengan skema database saat ini, aturan berlaku untuk semua sheet yang memiliki header yang cocok; sheet/file tidak memiliki scope mapping tersendiri.",
   },
   {
     q: "Bagaimana penanganan file Excel yang diproteksi password (seperti KB Insurance)?",
@@ -178,11 +178,11 @@ export default function UserGuidePage({ onNavigate }) {
                   <div className="flex items-center gap-2">
                     <AdjustmentsHorizontalIcon className="w-5 h-5 text-[var(--color-brand)]" />
                     <span className="font-semibold text-[var(--color-brand)] text-[13px]">
-                      1. Lookup Profil per Cedant &amp; Sheet
+                      1. Lookup Profil per Cedant &amp; Dataset
                     </span>
                   </div>
                   <p className="text-[var(--color-ink-muted)] text-xs leading-relaxed">
-                    Aturan OS Cedant dibaca dari <code className="font-mono text-[var(--color-ink)]">rekonsiliasi.master_mapping_column</code>, sedangkan Infopack dari <code className="font-mono text-[var(--color-ink)]">rekonsiliasi.master_mapping_column_infopack</code>. Aturan memetakan nama sheet pada <code className="font-mono text-[var(--color-ink)]">argument</code> ke field target; jika daftar sheet kosong, aturan berlaku untuk semua sheet.
+                    Aturan OS Cedant dibaca dari <code className="font-mono text-[var(--color-ink)]">webos_master_mapping_column_cedant</code>, sedangkan Infopack dari <code className="font-mono text-[var(--color-ink)]">webos_master_mapping_column_infopack</code>. Kolom SQL biasa menyimpan field, header sumber, dan versi mapping; aturan berlaku untuk semua sheet dengan header yang cocok.
                   </p>
                 </div>
 
@@ -190,11 +190,11 @@ export default function UserGuidePage({ onNavigate }) {
                   <div className="flex items-center gap-2">
                     <TableCellsIcon className="w-5 h-5 text-[var(--color-ink)]" />
                     <span className="font-semibold text-[var(--color-ink)] text-[13px]">
-                      2. Core Fields + Raw JSON Preservation
+                      2. Core Fields + Raw Per-Cell Preservation
                     </span>
                   </div>
                   <p className="text-[var(--color-ink-muted)] text-xs leading-relaxed">
-                    Saat konfirmasi upload selesai, sistem menyimpan field inti terstruktur sekaligus mempertahankan seluruh pasangan kolom-nilai asli dari Excel di JSONB dan mencatat struktur kolom di <strong>Header Catalog</strong> beserta versi mapping aktif.
+                    Saat upload diproses, sistem menyimpan field inti terstruktur dan mempertahankan nilai Excel per sel di <code className="font-mono">webos_raw_rows</code>. Posisi/header kolom dicatat di <strong>Header Catalog</strong>; mapping disimpan sebagai baris SQL biasa.
                   </p>
                 </div>
               </div>
@@ -208,7 +208,7 @@ export default function UserGuidePage({ onNavigate }) {
                     <strong>Prepare (<code className="font-mono">POST /prepare</code>)</strong>: Memindai semua sheet dan mencatatnya per sheet di <code className="font-mono">upload_table</code> dengan status awal.
                   </li>
                   <li>
-                    Jika mapping field wajib cocok dan lengkap, sheet diproses otomatis dan menjadi <code className="font-mono">ready</code>. Jika belum lengkap, sheet menunggu pemeriksaan dengan status <code className="font-mono">needs_review</code>; operator dapat memperbaiki mapping atau menandainya <code className="font-mono">skipped</code> bila tidak dipakai.
+                    Setelah upload, layar hasil menampilkan status setiap sheet. Sheet <code className="font-mono">ready</code> sudah diproses; untuk <code className="font-mono">needs_review</code>, klik <strong>Tinjau</strong> untuk memperbaiki mapping atau menandai sheet <code className="font-mono">skipped</code> bila tidak dipakai. Activity Log tetap menyediakan jalur tinjau sebagai cadangan.
                   </li>
                   <li>
                     Hanya sheet <code className="font-mono">ready</code> yang masuk ke Master. Sheet <code className="font-mono">skipped</code> tetap tercatat untuk audit, dan batch selesai setelah seluruh sheet berstatus <code className="font-mono">ready</code> atau <code className="font-mono">skipped</code>.

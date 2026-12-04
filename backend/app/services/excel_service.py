@@ -7,6 +7,8 @@ import json
 import math
 import os
 import re
+from datetime import date, datetime, time
+from numbers import Number
 import pandas as pd
 import numpy as np
 from io import BytesIO
@@ -43,6 +45,18 @@ def _sanitize(val):
     if isinstance(val, float) and (math.isnan(val) or math.isinf(val)):
         return None
     return val
+
+
+def _raw_excel_cell_type(value) -> str:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return "blank"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, (datetime, date, time, pd.Timestamp)):
+        return "date"
+    if isinstance(value, Number):
+        return "number"
+    return "text"
 
 
 def _row_to_dict(series: pd.Series) -> dict:
@@ -1178,10 +1192,14 @@ def _ingest_excel_raw_openpyxl(workbook, sheet_name: Optional[str]) -> dict:
     parsed_rows = []
     for excel_row, values in rows:
         row_data = {}
+        cell_types = {}
         for index, header in enumerate(headers):
             value = _sanitize(values[index] if index < len(values) else None)
+            cell_types[header] = _raw_excel_cell_type(value)
             row_data[header] = str(value) if value is not None else ""
-        parsed_rows.append({"excel_row": excel_row, "data": row_data})
+        parsed_rows.append(
+            {"excel_row": excel_row, "data": row_data, "cell_types": cell_types}
+        )
     return {
         "sheet": target,
         "columns": headers,
@@ -1222,13 +1240,19 @@ def ingest_excel_raw(
         df.index,
         df.itertuples(index=False, name=None),
     ):
-        row_data = {
-            header: _sanitize(value)
-            for header, value in zip(headers, values)
+        raw_values = [
+            _sanitize(value)
+            for value in values
+        ]
+        row_data = dict(zip(headers, raw_values))
+        cell_types = {
+            header: _raw_excel_cell_type(value)
+            for header, value in zip(headers, raw_values)
         }
         rows.append({
             "excel_row": header_row + int(source_index) + 2,
             "data": row_data,
+            "cell_types": cell_types,
         })
     return {
         "sheet": actual_sheet,

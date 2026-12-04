@@ -49,6 +49,14 @@ const WIZARD_STEPS = [
   { id: "EXECUTING", label: "Process & Save",       subtitle: "Simpan ke database & arsipkan semua kolom" },
 ];
 
+const UPLOAD_SHEET_STATUS = {
+  ready: { label: "Berhasil diproses", tone: "valid" },
+  needs_review: { label: "Perlu ditinjau", tone: "warning" },
+  skipped: { label: "Tidak dipakai", tone: "neutral" },
+  empty: { label: "Kosong", tone: "neutral" },
+  error: { label: "Gagal", tone: "danger" },
+};
+
 /** Target fields users can map for each dataset type. */
 export const TARGET_SEARCH_COLUMNS = [
   {
@@ -939,10 +947,9 @@ export default function ComparePage({ onNavigate }) {
     executeUpload({ skipSelected: true });
   };
 
-  const handleContinueNextSheet = () => {
-    const nextSheet = uploadResult?.pending_sheets?.[0];
-    if (!nextSheet) return;
-    handleSheetChange(nextSheet.sheet_name);
+  const handleReviewSheet = (sheet) => {
+    if (!sheet) return;
+    handleSheetChange(sheet.sheet_name);
     setUploadResult(null);
     setCurrentStep("MAPPING");
   };
@@ -1813,20 +1820,68 @@ export default function ComparePage({ onNavigate }) {
               <p className="text-xs text-[var(--color-ink-muted)]">
                 {uploadResult.message}
               </p>
-              {uploadResult.pending_sheets?.length > 0 && (
-                <ul className="mt-2 space-y-1 text-xs text-amber-700">
-                  {uploadResult.pending_sheets.map((sheet) => (
-                    <li key={sheet.table_id}>
-                      {sheet.sheet_name}: {sheet.error_message
-                        || (sheet.missing_fields?.length
-                          ? `Belum dipetakan: ${sheet.missing_fields.join(", ")}`
-                          : "Mapping perlu ditinjau.")}
-                    </li>
-                  ))}
-                </ul>
-              )}
             </div>
           </div>
+
+          {uploadResult.sheets?.length > 0 && (
+            <section className="space-y-3" aria-labelledby="upload-sheet-status-title">
+              <div>
+                <h3
+                  id="upload-sheet-status-title"
+                  className="text-sm font-bold text-[var(--color-ink)]"
+                >
+                  Status Sheet ({uploadResult.sheets.length})
+                </h3>
+                <p className="mt-1 text-xs text-[var(--color-ink-muted)]">
+                  Sheet yang perlu ditinjau dapat dipetakan atau ditandai tidak dipakai.
+                </p>
+              </div>
+              <ul className="divide-y divide-[var(--color-line)] rounded-[var(--radius-control)] border border-[var(--color-line)]">
+                {uploadResult.sheets.map((sheet) => {
+                  const status = UPLOAD_SHEET_STATUS[sheet.status] || {
+                    label: sheet.status || "Menunggu",
+                    tone: "neutral",
+                  };
+                  const reviewMessage = sheet.error_message
+                    || (sheet.missing_fields?.length
+                      ? `Belum dipetakan: ${sheet.missing_fields.join(", ")}`
+                      : "Mapping perlu ditinjau.");
+
+                  return (
+                    <li
+                      key={sheet.table_id ?? sheet.sheet_name}
+                      className="flex flex-col gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
+                    >
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-semibold text-[var(--color-ink)]">
+                            {sheet.sheet_name || "Sheet"}
+                          </span>
+                          <Badge tone={status.tone} dot>
+                            {status.label}
+                          </Badge>
+                        </div>
+                        {sheet.status === "needs_review" && (
+                          <p className="text-xs text-[var(--color-warning)]">
+                            {reviewMessage}
+                          </p>
+                        )}
+                      </div>
+                      {sheet.status === "needs_review" && (
+                        <Button
+                          variant="secondary"
+                          onClick={() => handleReviewSheet(sheet)}
+                          className="shrink-0"
+                        >
+                          Tinjau / pilih tidak dipakai
+                        </Button>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            </section>
+          )}
 
           {/* Stat Metrics */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5">
@@ -1869,14 +1924,6 @@ export default function ComparePage({ onNavigate }) {
               Upload File Lain
             </Button>
             <div className="flex items-center gap-2.5 flex-wrap justify-end">
-              {uploadResult.pending_sheets?.length > 0 && (
-                <Button
-                  variant="primary"
-                  onClick={handleContinueNextSheet}
-                >
-                  Lanjutkan Sheet Berikutnya ({uploadResult.pending_sheets.length})
-                </Button>
-              )}
               <Button
                 variant="secondary"
                 onClick={() => onNavigate?.("registry")}

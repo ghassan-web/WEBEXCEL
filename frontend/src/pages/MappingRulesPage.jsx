@@ -141,7 +141,6 @@ export default function MappingRulesPage() {
       await addColumnMappingVersion({
         cedant_code: group.cedantCode,
         dataset_type: datasetType,
-        sheet_names: group.sheetNames,
         mapping,
       });
       setEditing(null);
@@ -170,7 +169,7 @@ export default function MappingRulesPage() {
     <div className="mx-auto w-full max-w-[1600px] px-4 sm:px-6 py-6 space-y-5 font-sans text-[var(--color-ink)] saas-page-enter">
       <PageHeader
         title={`Mapping Rules — ${datasetType}`}
-        description="Lihat riwayat versi dan tambahkan aturan pemetaan kolom Excel per cedant & sheet. Tekan (+) untuk menyimpan mapping baru sebagai versi berikutnya."
+        description="Lihat riwayat versi dan tambahkan aturan pemetaan kolom Excel per cedant & dataset. Mapping berlaku untuk semua sheet dengan header yang cocok."
         actions={
           <Button
             variant="secondary"
@@ -214,7 +213,7 @@ export default function MappingRulesPage() {
 
         <div className="flex items-center gap-2 text-xs text-[var(--color-ink-muted)]">
           <Badge tone="brand">
-            {loading ? "Memuat…" : `${versionGroups.length} cedant/sheet`}
+            {loading ? "Memuat…" : `${versionGroups.length} cedant/dataset`}
           </Badge>
           <Badge tone="neutral">
             {loading ? "—" : `${totalVersions} versi`}
@@ -263,7 +262,7 @@ export default function MappingRulesPage() {
               type="text"
               value={search}
               onChange={(event) => setSearch(event.target.value)}
-              placeholder="Cari cedant, sheet, field, atau header..."
+              placeholder="Cari cedant, field, atau header..."
               className="w-full h-9 pl-9 pr-14 rounded-[var(--radius-control)] border border-[var(--color-line)] bg-[var(--color-surface)] text-xs text-[var(--color-ink)] placeholder:text-[var(--color-ink-muted)] focus:outline-none focus:border-[var(--color-brand)]"
             />
             <span className="absolute right-3 top-1/2 -translate-y-1/2 text-[11px] font-mono text-[var(--color-ink-muted)]">
@@ -299,7 +298,7 @@ export default function MappingRulesPage() {
                 </Badge>
                 <span className="text-sm font-bold text-[var(--color-ink)]">{group.cedant}</span>
                 <span className="text-xs text-[var(--color-ink-muted)]">
-                  · Sheet: <span className="font-medium text-[var(--color-ink-body)]">{group.sheetMet}</span>
+                  · Scope: <span className="font-medium text-[var(--color-ink-body)]">Semua sheet</span>
                 </span>
               </div>
 

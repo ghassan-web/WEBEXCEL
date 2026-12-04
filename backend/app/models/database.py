@@ -51,7 +51,7 @@ WEBOS_TABLES = {
     "mapping_cedant": _validated_identifier("WEBOS_MAPPING_CEDANT_TABLE", "webos_master_mapping_column_cedant"),
     "mapping_infopack": _validated_identifier("WEBOS_MAPPING_INFOPACK_TABLE", "webos_master_mapping_column_infopack"),
     "oscedant_code": _validated_identifier("WEBOS_OSCEDANT_CODE_TABLE", "webos_master_oscedant_code"),
-    "raw_rows": _validated_identifier("WEBOS_RAW_ROWS_TABLE", "webos_master_raw_rows"),
+    "raw_rows": _validated_identifier("WEBOS_RAW_ROWS_TABLE", "webos_raw_rows"),
     "upload_batch": _validated_identifier("WEBOS_UPLOAD_BATCH_TABLE", "webos_upload_batch"),
     "upload_table": _validated_identifier("WEBOS_UPLOAD_TABLE", "webos_upload_table"),
 }

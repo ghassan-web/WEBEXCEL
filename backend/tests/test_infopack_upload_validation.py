@@ -34,15 +34,17 @@ from app.routers.master import (
     _workflow_mapping_status,
     get_upload_table_mapping,
 )
-from app.models.models import MasterOsCedant, MasterOsInfopack, MasterRawRow, ScannedSchema
+from app.models.database import WEBOS_TABLES
+from app.models.models import MasterOsCedant, MasterOsInfopack, ScannedSchema
 from app.services.excel_service import ingest_excel_raw
 
 
 class InfopackUploadValidationTests(unittest.TestCase):
     def test_master_and_upload_archive_models_use_rekonsiliasi_schema(self):
-        for model in (MasterOsCedant, MasterOsInfopack, MasterRawRow, ScannedSchema):
+        for model in (MasterOsCedant, MasterOsInfopack, ScannedSchema):
             with self.subTest(model=model.__name__):
                 self.assertEqual(model.__table__.schema, "public")
+        self.assertEqual(WEBOS_TABLES["raw_rows"], "webos_raw_rows")
 
     def setUp(self):
         self.headers = [
@@ -413,7 +415,6 @@ class InfopackUploadValidationTests(unittest.TestCase):
             "sheet_index": 0,
             "table_status": "needs_review",
             "mapping_version": None,
-            "applied_mapping": None,
         }
         catalog = [
             {"field_name": "class_code", "default_source": "column"},
@@ -435,7 +436,6 @@ class InfopackUploadValidationTests(unittest.TestCase):
                         "app.routers.master._read_workflow_raw_rows",
                         return_value=[
                             (
-                                None,
                                 {
                                     "Class Code": "FORM",
                                     "Class of Business": "Fire",
@@ -519,7 +519,7 @@ class InfopackUploadValidationTests(unittest.TestCase):
             (True, []),
         )
 
-    def test_class_code_rule_from_another_sheet_does_not_make_mapping_required(self):
+    def test_class_code_rule_applies_globally_when_header_exists(self):
         class FakeResult:
             def mappings(self):
                 return self
@@ -557,7 +557,7 @@ class InfopackUploadValidationTests(unittest.TestCase):
             "Claims.xlsx",
         )
 
-        self.assertNotIn("class_code", mapping_rule_fields)
+        self.assertIn("class_code", mapping_rule_fields)
 
     def test_infopack_mapping_rules_normalize_legacy_aliases_for_multiple_headers(self):
         column_fields = (
@@ -1191,7 +1191,7 @@ class InfopackUploadValidationTests(unittest.TestCase):
         )
         self.assertEqual(configured_fields, {"loss_ref", "dol", "gross"})
 
-    def test_infopack_mapping_does_not_guess_between_same_sheet_sources(self):
+    def test_infopack_mapping_uses_latest_global_rule_even_for_renamed_file(self):
         rows = [
             {
                 "mapping_version": 1,
@@ -1242,9 +1242,9 @@ class InfopackUploadValidationTests(unittest.TestCase):
             "Renamed_InfoPack.xlsx",
         )
 
-        self.assertIsNone(version)
-        self.assertEqual(mapping, {})
-        self.assertEqual(configured_fields, set())
+        self.assertEqual(version, 2)
+        self.assertEqual(mapping, {"loss_ref": "XOL Claim"})
+        self.assertEqual(configured_fields, {"loss_ref"})
 
     def test_headerless_claim_reference_overrides_stale_policy_mapping(self):
         headers = ["POLICY NO", "Unnamed: 1", "NAME INSURED", "OWN RETENTION"]
@@ -1289,7 +1289,7 @@ class InfopackUploadValidationTests(unittest.TestCase):
 
         self.assertIsNone(_infer_headerless_loss_ref(headers, rows))
 
-    def test_partial_old_file_mapping_is_a_suggestion_not_a_rule(self):
+    def test_partial_infopack_mapping_applies_globally(self):
         row = {
             "mapping_version": 4,
             "field_name": "loss_ref",
@@ -1328,7 +1328,7 @@ class InfopackUploadValidationTests(unittest.TestCase):
 
         self.assertEqual(version, 4)
         self.assertEqual(mapping, {"loss_ref": "POLICY NO"})
-        self.assertEqual(rule_fields, set())
+        self.assertEqual(rule_fields, {"loss_ref"})
 
     def test_saved_null_header_mapping_uses_its_column_index(self):
         row = {
@@ -1403,6 +1403,7 @@ class InfopackUploadValidationTests(unittest.TestCase):
         class FakeDatabase:
             def __init__(self):
                 self.mapping_inserts = None
+                self.mapping_sql = ""
 
             def execute(self, query, parameters=None):
                 query_text = str(query)
@@ -1410,6 +1411,7 @@ class InfopackUploadValidationTests(unittest.TestCase):
                     return FakeResult([("POLICY NO", 1), (None, 4)])
                 if "INSERT INTO public.webos_master_mapping_column_infopack" in query_text:
                     self.mapping_inserts = parameters
+                    self.mapping_sql = query_text
                 return FakeResult()
 
         database = FakeDatabase()
@@ -1438,19 +1440,10 @@ class InfopackUploadValidationTests(unittest.TestCase):
         self.assertEqual((version, created), (1, True))
         self.assertEqual(database.mapping_inserts[0]["column_index"], 4)
         self.assertIsNone(database.mapping_inserts[0]["header_name"])
-        self.assertEqual(
-            json.loads(database.mapping_inserts[0]["argument"]),
-            {
-                "source_tables": [
-                    {
-                        "file_name": "Artarindo.xlsx",
-                        "sheet_name": "Exhibit 3.4",
-                    }
-                ]
-            },
-        )
+        self.assertNotIn("argument", database.mapping_inserts[0])
+        self.assertNotIn("argument", database.mapping_sql)
 
-    def test_infopack_mapping_matches_download_copy_suffix_for_source_file(self):
+    def test_infopack_mapping_uses_latest_global_version(self):
         rows = [
             {
                 "mapping_version": 1,
@@ -1501,8 +1494,8 @@ class InfopackUploadValidationTests(unittest.TestCase):
             "OONA Info Pack (1).xlsx",
         )
 
-        self.assertEqual(version, 1)
-        self.assertEqual(mapping, {"loss_ref": "Claim No"})
+        self.assertEqual(version, 2)
+        self.assertEqual(mapping, {"loss_ref": "XOL Claim"})
         self.assertEqual(configured_fields, {"loss_ref"})
 
     def test_os_required_fields_must_exist_as_column_catalog_fields(self):

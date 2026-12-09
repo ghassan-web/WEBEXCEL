@@ -138,7 +138,7 @@ class InfopackUploadValidationTests(unittest.TestCase):
 
         _validate_infopack_headers(headers, mapping)
 
-    def test_rejects_rows_with_invalid_mapped_values(self):
+    def test_rejects_rows_with_invalid_dol_but_ignores_optional_amounts(self):
         row = _extract_infopack_row(
             {
                 "data": {
@@ -164,7 +164,8 @@ class InfopackUploadValidationTests(unittest.TestCase):
 
         self.assertEqual(raised.exception.status_code, 422)
         self.assertIn("DOL", raised.exception.detail)
-        self.assertIn("Gross", raised.exception.detail)
+        self.assertIn("not-a-date", raised.exception.detail)
+        self.assertNotIn("Gross", raised.exception.detail)
 
     def test_workflow_validation_allows_blank_mapped_values(self):
         row = {
@@ -192,7 +193,8 @@ class InfopackUploadValidationTests(unittest.TestCase):
 
         self.assertIn("baris Excel: 8", raised.exception.detail)
         self.assertIn("DOL", raised.exception.detail)
-        self.assertIn("Gross", raised.exception.detail)
+        self.assertIn("not-a-date", raised.exception.detail)
+        self.assertNotIn("Gross", raised.exception.detail)
 
     def test_workflow_accepts_infopack_mapping_with_core_fields(self):
         complete, missing = _workflow_mapping_status(

@@ -1,10 +1,13 @@
 import { useState, useRef, useMemo, useEffect } from "react";
+import InfopackHeaderPreview from "../components/InfopackHeaderPreview";
+import { REVIEW_LABELS, reviewSignature, updateSheetDraft, allSelectedReviewed, selectedConfirmations } from "../utils/selectedSheetReview";
 import { useColumnMappings } from "../hooks/useColumnMappings";
 import {
   confirmMasterUploadMapping,
   inspectMasterFile,
   prepareMasterUpload,
   skipMasterUploadSheet,
+  reparseInfopackHeader,
 } from "../services/api";
 import { Button, Badge, PageHeader } from "../components/ui";
 import {
@@ -344,6 +347,7 @@ export default function ComparePage({ onNavigate }) {
   const [currentStep, setCurrentStep] = useState("UPLOAD"); // 'UPLOAD' | 'MAPPING' | 'EXECUTING' | 'SUCCESS'
   const [activeTab, setActiveTab] = useState("os"); // 'os' | 'infopack'
   const [bulan, setBulan] = useState("08");
+  const [treatyType, setTreatyType] = useState("");
   const [tahun, setTahun] = useState(String(new Date().getFullYear()));
 
   /* ── Insurance Company Search & Selection ── */
@@ -359,6 +363,13 @@ export default function ComparePage({ onNavigate }) {
   const [isInspecting, setIsInspecting] = useState(false);
   const [inspectData, setInspectData] = useState(null);
   const [selectedSheet, setSelectedSheet] = useState("");
+  const [sheetScope, setSheetScope] = useState("all");
+  const [processingSheets, setProcessingSheets] = useState([]);
+  const [availableWorkbookSheets, setAvailableWorkbookSheets] = useState([]);
+  const inspectRequestRef = useRef(0);
+  const [headerRanges, setHeaderRanges] = useState({});
+  const [headerPreviewDirty, setHeaderPreviewDirty] = useState(false);
+  const [sheetReviews, setSheetReviews] = useState({});
   const [mapping, setMapping] = useState({}); // { dol: "DOL", ... }
   const [filterMode, setFilterMode] = useState("ALL"); // 'ALL' | 'MATCHED' | 'UNMATCHED'
   const [filterText, setFilterText] = useState("");
@@ -385,6 +396,9 @@ export default function ComparePage({ onNavigate }) {
   });
 
   const isInfopack = activeTab === "infopack";
+  const selectedReviewMode = sheetScope === "selected";
+  const activeReviewMatches = sheetReviews[selectedSheet]?.signature === reviewSignature(mapping, inspectData?.sheet_columns?.[selectedSheet] || [], headerRanges[selectedSheet]);
+  const selectionReviewed = allSelectedReviewed(processingSheets, sheetReviews) && activeReviewMatches;
   const tipeData = isInfopack ? "Infopack" : "OS Cedant";
   const targetSearchColumns = isInfopack
     ? inspectData?.target_schema?.length
@@ -479,20 +493,39 @@ export default function ComparePage({ onNavigate }) {
     return inspectData.sheet_row_counts?.[selectedSheet] ?? 0;
   }, [inspectData, selectedSheet]);
 
+  useEffect(() => {
+    if (!selectedReviewMode || !inspectData || inspectData.list_only || !selectedSheet) return;
+    setSheetReviews((previous) => updateSheetDraft(previous, selectedSheet, mapping, scannedColumns, headerRanges[selectedSheet]));
+  }, [selectedReviewMode, inspectData, selectedSheet, mapping, scannedColumns, headerRanges]);
+
   /* ── Jalankan Header Scanner (/api/master/inspect) dengan dukungan password opsional ── */
-  const runInspectFile = async (rawFile, activeCedantObj, passwordValue = "") => {
+  const runInspectFile = async (rawFile, activeCedantObj, passwordValue = "", options = {}) => {
+    const requestId = ++inspectRequestRef.current;
     setIsInspecting(true);
     setErrorMessage("");
     try {
       const fd = new FormData();
       fd.append("file", rawFile);
       fd.append("tipe_data", tipeData);
+      {
+        const listOnly = options.listOnly ?? sheetScope === "selected";
+        if (listOnly) fd.append("list_only", "true");
+        if (!listOnly && options.sheets) {
+          options.sheets.forEach((name) => fd.append("sheet_names", name));
+        }
+      }
+      if (isInfopack) fd.append("treaty_type", treatyType);
       if (activeCedantObj?.name) fd.append("cedant", activeCedantObj.name);
       if (activeCedantObj?.code) fd.append("cedant_code", activeCedantObj.code);
       if (passwordValue) fd.append("excel_password", passwordValue);
 
       const res = await inspectMasterFile(fd);
+      if (requestId !== inspectRequestRef.current) return false;
+      setAvailableWorkbookSheets(res.available_sheets || []);
       setInspectData(res);
+      setHeaderRanges({});
+      setSheetReviews({});
+      setHeaderPreviewDirty(false);
       if (passwordValue) {
         setExcelPassword(passwordValue);
       }
@@ -503,6 +536,12 @@ export default function ComparePage({ onNavigate }) {
         error: "",
         submitting: false,
       }));
+      if (res.list_only) {
+        setSelectedSheet("");
+        setMapping({});
+        setPreparedUpload(null);
+        return true;
+      }
 
       let resolvedCedant = activeCedantObj;
       if (!resolvedCedant && res.cedant_code) {
@@ -533,6 +572,7 @@ export default function ComparePage({ onNavigate }) {
       setPreparedUpload(null);
       return true;
     } catch (err) {
+      if (requestId !== inspectRequestRef.current) return false;
       if (err.code === "EXCEL_PASSWORD_REQUIRED" || err.code === "EXCEL_PASSWORD_INVALID") {
         setPasswordModal({
           open: true,
@@ -543,6 +583,7 @@ export default function ComparePage({ onNavigate }) {
           pendingAction: "inspect",
           pendingFile: rawFile,
           pendingCedant: activeCedantObj,
+          inspectOptions: options,
           skipSelected: false,
         });
         setInspectData(null);
@@ -552,7 +593,7 @@ export default function ComparePage({ onNavigate }) {
       setInspectData(null);
       return false;
     } finally {
-      setIsInspecting(false);
+      if (requestId === inspectRequestRef.current) setIsInspecting(false);
     }
   };
 
@@ -567,6 +608,10 @@ export default function ComparePage({ onNavigate }) {
 
     setErrorMessage("");
     setFile(rawFile);
+    setAvailableWorkbookSheets([]);
+    setProcessingSheets([]);
+    setInspectData(null);
+    setPreparedUpload(null);
     setUploadResult(null);
     setExcelPassword("");
 
@@ -596,9 +641,39 @@ export default function ComparePage({ onNavigate }) {
     await runInspectFile(rawFile, activeCedantObj, "");
   };
 
+  const invalidateSheetScan = () => {
+    setSheetReviews({});
+    inspectRequestRef.current += 1;
+    setInspectData(null);
+    setPreparedUpload(null);
+    setSelectedSheet("");
+    setMapping({});
+    setUploadResult(null);
+    setErrorMessage("");
+  };
+
+  const handleSheetScopeChange = (scope) => {
+    setSheetScope(scope);
+    invalidateSheetScan();
+    if (file) runInspectFile(file, selectedCedant, excelPassword, { listOnly: scope === "selected" });
+  };
+
+  const handleProcessingSheetToggle = (name, checked) => {
+    setProcessingSheets((previous) => availableWorkbookSheets.filter(
+      (sheet) => sheet === name ? checked : previous.includes(sheet)
+    ));
+    invalidateSheetScan();
+  };
+
+  const scanSelectedSheets = async () => {
+    if (!file || !processingSheets.length) return;
+    await runInspectFile(file, selectedCedant, excelPassword, { listOnly: false, sheets: processingSheets });
+  };
+
   /* Saat user mengganti sheet aktif, jalankan pencocokan ulang untuk sheet tersebut */
   const handleSheetChange = (newSheet) => {
     setSelectedSheet(newSheet);
+    setHeaderPreviewDirty(false);
     const cols = inspectData?.sheet_columns?.[newSheet] || [];
     const backendMap = inspectData?.auto_mappings?.[newSheet] || {};
     const preparedSheet = preparedUpload?.sheets?.find(
@@ -610,7 +685,7 @@ export default function ComparePage({ onNavigate }) {
       isInfopack ? null : currentProfile,
       targetSearchColumns
     );
-    setMapping(keepMappingsPresentInHeaders({
+    setMapping(keepMappingsPresentInHeaders((selectedReviewMode && sheetReviews[newSheet]?.mapping) || {
       ...targetMap,
       ...(!isInfopack ? profileMapping : {}),
       ...backendMap,
@@ -636,6 +711,52 @@ export default function ComparePage({ onNavigate }) {
       ...backendMap,
       ...preparedMap,
     }, cols, targetSearchColumns));
+  };
+
+  const applyInfopackHeaderBounds = async (first, last, sourceFile, password, dataRanges) => {
+    setSubmitting(true);
+    try {
+    const archived = preparedUpload?.sheets?.find((sheet) => sheet.sheet_name === selectedSheet);
+    let headers, samples, suggested, preview, totalRows;
+    if (archived?.table_id) {
+      const fd = new FormData();
+      fd.append("header_start_row", first); fd.append("header_end_row", last);
+      dataRanges.forEach(([a,b]) => {fd.append("data_start_rows", a); fd.append("data_end_rows", b);});
+      if (sourceFile) fd.append("file", sourceFile);
+      if (password) fd.append("excel_password", password);
+      const result = await reparseInfopackHeader(archived.table_id, fd);
+      headers = result.headers; samples = result.sample_rows?.[0]?.values || {};
+      suggested = result.suggested_mapping || {}; preview = result.header_preview;
+      totalRows = result.total_rows;
+      setPreparedUpload((previous) => ({ ...previous, sheets: previous.sheets.map((sheet) => sheet.table_id === archived.table_id ? {
+        ...sheet, headers, suggested_mapping: suggested, total_rows: result.total_rows,
+        status: "needs_review", header_review_required: false, error_message: null,
+      } : sheet) }));
+    } else {
+      const fd = new FormData();
+      fd.append("file", file); fd.append("tipe_data", tipeData);
+      if (selectedCedant?.code) fd.append("cedant_code", selectedCedant.code);
+      if (selectedCedant?.name) fd.append("cedant", selectedCedant.name);
+      if (excelPassword) fd.append("excel_password", excelPassword);
+      fd.append("sheet_names", selectedSheet); fd.append("header_start_row", first); fd.append("header_end_row", last);
+      dataRanges.forEach(([a,b]) => {fd.append("data_start_rows", a); fd.append("data_end_rows", b);});
+      const result = await inspectMasterFile(fd);
+      headers = result.sheet_columns[selectedSheet]; samples = result.sheet_samples[selectedSheet] || {};
+      suggested = result.auto_mappings[selectedSheet] || {}; preview = result.sheet_previews[selectedSheet];
+      totalRows = result.sheet_row_counts[selectedSheet];
+    }
+    setHeaderRanges((previous) => ({ ...previous, [selectedSheet]: { first, last, dataRanges } }));
+    setInspectData((previous) => ({ ...previous,
+      sheet_columns: { ...previous.sheet_columns, [selectedSheet]: headers },
+      sheet_samples: { ...previous.sheet_samples, [selectedSheet]: samples },
+      sheet_row_counts: { ...previous.sheet_row_counts, [selectedSheet]: totalRows },
+      auto_mappings: { ...previous.auto_mappings, [selectedSheet]: suggested },
+      sheet_previews: { ...previous.sheet_previews, [selectedSheet]: preview },
+    }));
+    setMapping(keepMappingsPresentInHeaders({ ...matchExcelColumnsToTargets(headers, null, targetSearchColumns), ...suggested }, headers, targetSearchColumns));
+    setHeaderPreviewDirty(false);
+    return { header_preview: preview };
+    } finally { setSubmitting(false); }
   };
 
   /* Mengubah penugasan kolom Excel ke field target. */
@@ -668,9 +789,37 @@ export default function ComparePage({ onNavigate }) {
   );
   const missingRequiredCount = missingRequiredTargets.length;
 
+  const decideSelectedSheet = (status) => {
+    if (!selectedReviewMode || submitting) return;
+    if (status === "confirmed" && (headerPreviewDirty || inspectData?.sheet_previews?.[selectedSheet]?.needs_review || missingRequiredCount > 0 || scannedColumns.length === 0)) {
+      setErrorMessage("Periksa preview header dan petakan field wajib sheet ini sebelum konfirmasi.");
+      return;
+    }
+    setSheetReviews((previous) => ({ ...previous, [selectedSheet]: {
+      mapping: { ...mapping }, signature: reviewSignature(mapping, scannedColumns, headerRanges[selectedSheet]), status,
+    } }));
+    setErrorMessage("");
+  };
+
   /* ── Eksekusi Simpan ke Master Database (Step 2 -> Step 3) ── */
   const executeUpload = async ({ skipSelected = false, passwordOverride = null } = {}) => {
     if (!file) return;
+    if (selectedReviewMode && (!selectionReviewed || headerPreviewDirty && sheetReviews[selectedSheet]?.status === "confirmed")) {
+      setErrorMessage("Periksa setiap tab dan pilih Konfirmasi, Tinjau nanti, atau Tidak dipakai sebelum memproses.");
+      return;
+    }
+    if (!selectedReviewMode && !skipSelected && (headerPreviewDirty || isInfopack && inspectData?.sheet_previews?.[selectedSheet]?.needs_review)) {
+      setErrorMessage("Periksa dan terapkan batas header terlebih dahulu.");
+      return;
+    }
+    if (sheetScope === "selected" && (!processingSheets.length || !inspectData || inspectData.list_only)) {
+      setErrorMessage("Pilih sheet dan jalankan scan terlebih dahulu.");
+      return;
+    }
+    if (isInfopack && !treatyType) {
+      setErrorMessage("Pilih tipe INFOPACK: Proportional atau Non-Proportional.");
+      return;
+    }
     setCurrentStep("EXECUTING");
     setSubmitting(true);
     setUploadPct(0);
@@ -692,6 +841,14 @@ export default function ComparePage({ onNavigate }) {
         fd.append("bulan", bulan);
         fd.append("tahun", tahun);
         fd.append("tipe_data", tipeData);
+        Object.entries(headerRanges).forEach(([name, bounds]) => {
+          fd.append("header_sheet_names", name); fd.append("header_start_rows", bounds.first); fd.append("header_end_rows", bounds.last);
+          (bounds.dataRanges || []).forEach(([a,b]) => {fd.append("data_range_sheet_names", name); fd.append("data_start_rows", a); fd.append("data_end_rows", b);});
+        });
+        if (sheetScope === "selected") {
+          processingSheets.forEach((name) => fd.append("sheet_names", name));
+        }
+      if (isInfopack) fd.append("treaty_type", treatyType);
         if (cedantName) fd.append("cedant", cedantName);
         if (cedantCode) fd.append("cedant_code", cedantCode);
         if (skipSelected) fd.append("skip_sheet_name", selectedSheet);
@@ -716,6 +873,15 @@ export default function ComparePage({ onNavigate }) {
       const results = [];
       const autoErrors = [];
 
+      if (selectedReviewMode) {
+        for (const sheet of updatedSheets) {
+          if (sheetReviews[sheet.sheet_name]?.status === "skipped" && !["ready", "skipped"].includes(sheet.status)) {
+            await skipMasterUploadSheet(sheet.table_id);
+            updatedSheets = updatedSheets.map((item) => item.table_id === sheet.table_id ? { ...item, status: "skipped", error_message: null } : item);
+          }
+        }
+      }
+
       if (skipSelected && selected.status !== "skipped") {
         await skipMasterUploadSheet(selected.table_id);
         updatedSheets = updatedSheets.map((item) =>
@@ -729,12 +895,13 @@ export default function ComparePage({ onNavigate }) {
         (item) =>
           !["ready", "skipped", "empty"].includes(item.status) &&
           item.mapping_complete &&
+          !item.header_review_required &&
           !item.error_message &&
           item.table_id !== selected.table_id
       );
-      const sheetsToConfirm = [...eligibleSheets];
+      const sheetsToConfirm = selectedReviewMode ? selectedConfirmations(updatedSheets, sheetReviews) : [...eligibleSheets];
       if (
-        !skipSelected &&
+        !selectedReviewMode && !skipSelected &&
         !["ready", "skipped", "empty"].includes(selected.status) &&
         missingRequiredCount === 0
       ) {
@@ -746,7 +913,7 @@ export default function ComparePage({ onNavigate }) {
         try {
           const confirmed = await confirmMasterUploadMapping(
             sheet.table_id,
-            isSelected ? mapping : sheet.suggested_mapping
+            selectedReviewMode ? sheetReviews[sheet.sheet_name].mapping : isSelected ? mapping : sheet.suggested_mapping
           );
           results.push({ ...confirmed, total_rows: sheet.total_rows });
           updatedSheets = updatedSheets.map((item) =>
@@ -768,7 +935,7 @@ export default function ComparePage({ onNavigate }) {
               ? { ...item, status: "needs_review", error_message: sheetError.message }
               : item
           );
-          if (isSelected) {
+          if (isSelected && !selectedReviewMode) {
             setPreparedUpload({ ...prepared, sheets: updatedSheets });
             throw sheetError;
           }
@@ -836,7 +1003,7 @@ export default function ComparePage({ onNavigate }) {
           0
         );
         messageParts.push(
-          `Periode lama diganti: ${rowsReplaced} baris Master dan ${resultRowsReplaced} baris hasil lama dihapus; ${rowsAppended} baris Master dan ${resultRowsAppended} baris hasil baru disimpan`
+          `Klaim dengan loss ref dan periode yang sama diganti: ${rowsReplaced} baris Master dan ${resultRowsReplaced} baris hasil lama dihapus; ${rowsAppended} baris Master dan ${resultRowsAppended} baris hasil baru disimpan`
         );
       }
       if (pendingSheets.length) {
@@ -906,7 +1073,7 @@ export default function ComparePage({ onNavigate }) {
     }
     setPasswordModal((prev) => ({ ...prev, submitting: true, error: "" }));
     if (passwordModal.pendingAction === "inspect") {
-      await runInspectFile(passwordModal.pendingFile, passwordModal.pendingCedant, pwd);
+      await runInspectFile(passwordModal.pendingFile, passwordModal.pendingCedant, pwd, passwordModal.inspectOptions || {});
     } else if (passwordModal.pendingAction === "prepare") {
       setExcelPassword(pwd);
       setPasswordModal((prev) => ({ ...prev, open: false, submitting: false }));
@@ -941,6 +1108,7 @@ export default function ComparePage({ onNavigate }) {
   const handleExecuteSave = () => executeUpload();
 
   const handleSkipSelectedSheet = () => {
+    if (selectedReviewMode) { decideSelectedSheet("skipped"); return; }
     if (!window.confirm(`Tandai sheet "${selectedSheet}" sebagai tidak dipakai?`)) {
       return;
     }
@@ -955,6 +1123,14 @@ export default function ComparePage({ onNavigate }) {
   };
 
   const handleResetAll = () => {
+    setSheetReviews({});
+    setHeaderRanges({});
+    setHeaderPreviewDirty(false);
+    inspectRequestRef.current += 1;
+    setIsInspecting(false);
+    setSheetScope("all");
+    setProcessingSheets([]);
+    setAvailableWorkbookSheets([]);
     setFile(null);
     setInspectData(null);
     setSelectedSheet("");
@@ -1244,15 +1420,48 @@ export default function ComparePage({ onNavigate }) {
                 </div>
               )}
 
-              {selectedCedant && currentProfile && (
-                <div className="mt-2 px-3 py-2 rounded-[var(--radius-control)] bg-[var(--color-brand-soft)]/60 border border-[var(--color-brand-line)] flex items-center gap-2 text-xs text-[var(--color-brand)]">
-                  <InformationCircleIcon className="w-4 h-4 shrink-0" />
-                  <span className="truncate">
-                    Sheet: <strong>{currentProfile.sheetMet}</strong> · Target DOL:{" "}
-                    <strong className="font-mono">{currentProfile.dateOfLoss}</strong>
-                  </span>
+              {(
+                <div className="relative mt-2">
+                  <div className="px-3 py-1.5 rounded-[var(--radius-control)] border border-[var(--color-brand-line)] flex flex-wrap items-center gap-1.5 text-xs text-[var(--color-brand)]">
+                    <InformationCircleIcon className="w-4 h-4 shrink-0" />
+                    <label htmlFor="upload-sheet-scope">Sheet:</label>
+                    <select id="upload-sheet-scope" value={sheetScope}
+                      disabled={submitting || isInspecting || passwordModal.open}
+                      onChange={(e) => handleSheetScopeChange(e.target.value)}
+                      className="max-w-full bg-[var(--color-surface)] text-[var(--color-brand)] py-1 pr-2 rounded text-xs">
+                      <option value="all">All sheets</option>
+                      <option value="selected">Pilih sheet tertentu</option>
+                    </select>
+                    {sheetScope === "selected" && (
+                      <details className="relative">
+                        <summary className="cursor-pointer px-2 py-1 rounded border border-[var(--color-brand-line)] bg-[var(--color-brand-soft)]">
+                          {processingSheets.length} sheet dipilih
+                        </summary>
+                        <div className="absolute left-0 top-full z-30 mt-1 w-64 max-w-[75vw] p-2 bg-[var(--color-surface)] text-[var(--color-ink)] border border-[var(--color-line)] rounded-[var(--radius-control)] shadow-lg">
+                          {!availableWorkbookSheets.length && <p className="p-2 text-[var(--color-ink-muted)]">Unggah file untuk melihat daftar sheet.</p>}
+                          <div className="max-h-64 overflow-y-auto">
+                            {availableWorkbookSheets.map((name) => (
+                              <label key={name} className="flex items-center gap-2 p-2 cursor-pointer hover:bg-[var(--color-surface-sunken)] rounded">
+                                <input type="checkbox" checked={processingSheets.includes(name)}
+                                  disabled={submitting || isInspecting || passwordModal.open}
+                                  onChange={(e) => handleProcessingSheetToggle(name, e.target.checked)} />
+                                <span className="break-words min-w-0">{name}</span>
+                              </label>
+                            ))}
+                          </div>
+                          <button type="button" disabled={!file || !processingSheets.length || isInspecting || submitting || passwordModal.open}
+                            onClick={(e) => { e.currentTarget.closest("details").removeAttribute("open"); scanSelectedSheets(); }}
+                            className="w-full mt-2 px-3 py-2 rounded bg-[var(--color-brand)] text-white disabled:opacity-50">
+                            Terapkan & scan
+                          </button>
+                        </div>
+                      </details>
+                    )}
+                    {currentProfile && <span>· Target DOL: <strong className="font-mono">{currentProfile.dateOfLoss}</strong></span>}
+                  </div>
                 </div>
               )}
+
             </div>
 
             {/* Cut-Off Period (Month & Year) */}
@@ -1263,7 +1472,7 @@ export default function ComparePage({ onNavigate }) {
                 </label>
                 <select
                   value={bulan}
-                  onChange={(e) => setBulan(e.target.value)}
+                  onChange={(e) => { setBulan(e.target.value); setPreparedUpload(null); }}
                   className="w-full h-[38px] px-3 bg-[var(--color-surface-sunken)] border border-[var(--color-line)] rounded-[var(--radius-control)] text-xs font-semibold text-[var(--color-ink)] focus:outline-none focus:border-[var(--color-brand)] cursor-pointer"
                 >
                   {MONTHS.map((m) => (
@@ -1279,7 +1488,7 @@ export default function ComparePage({ onNavigate }) {
                 </label>
                 <select
                   value={tahun}
-                  onChange={(e) => setTahun(e.target.value)}
+                  onChange={(e) => { setTahun(e.target.value); setPreparedUpload(null); }}
                   className="w-full h-[38px] px-3 bg-[var(--color-surface-sunken)] border border-[var(--color-line)] rounded-[var(--radius-control)] text-xs font-semibold text-[var(--color-ink)] focus:outline-none focus:border-[var(--color-brand)] cursor-pointer font-mono"
                 >
                   {YEARS.map((y) => (
@@ -1291,8 +1500,24 @@ export default function ComparePage({ onNavigate }) {
               </div>
             </div>
 
+            {isInfopack && (
+              <div className="lg:col-span-3">
+                <label className="block font-bold text-[var(--color-ink)] mb-1 text-xs">
+                  Tipe INFOPACK <span className="text-[var(--color-danger)]">*</span>
+                </label>
+                <select value={treatyType}
+                  disabled={submitting || isInspecting}
+                  onChange={(e) => { setTreatyType(e.target.value); setPreparedUpload(null); }}
+                  className="w-full h-[38px] px-3 bg-[var(--color-surface-sunken)] border border-[var(--color-line)] rounded-[var(--radius-control)] text-xs font-semibold text-[var(--color-ink)]">
+                  <option value="" disabled>Pilih tipe INFOPACK</option>
+                  <option value="PROPORTIONAL">Proportional</option>
+                  <option value="NON-PROPORTIONAL">Non-Proportional</option>
+                </select>
+              </div>
+            )}
+
             {/* Pipeline Status Pill */}
-            <div className="lg:col-span-3 flex items-center lg:justify-end lg:mt-5">
+            <div className={`${isInfopack ? "lg:col-span-12" : "lg:col-span-3"} flex items-center lg:justify-end lg:mt-5`}>
               {selectedCedant ? (
                 <div className="inline-flex items-center gap-2 px-3 py-1.5 h-[38px] rounded-[var(--radius-control)] text-xs bg-[var(--color-surface)] border border-[var(--color-line)] shadow-2xs">
                   <span className="w-2 h-2 rounded-full bg-[var(--color-valid)] shrink-0 animate-pulse" />
@@ -1361,6 +1586,8 @@ export default function ComparePage({ onNavigate }) {
                     <Badge tone="brand" dot>
                       Memindai Header Excel...
                     </Badge>
+                  ) : inspectData?.list_only ? (
+                    <Badge tone="brand" dot>Pilih sheet untuk mulai scan</Badge>
                   ) : inspectData ? (
                     <Badge tone="valid" dot>
                       ✓ {scannedColumns.length} Kolom Header Terdeteksi
@@ -1417,7 +1644,7 @@ export default function ComparePage({ onNavigate }) {
                 </div>
 
                 {/* Sheet Selector Dropdown */}
-                {inspectData?.available_sheets?.length > 0 && (
+                {!inspectData?.list_only && inspectData?.available_sheets?.length > 0 && (
                   <div className="flex items-center gap-2 shrink-0">
                     <label className="text-xs font-semibold text-[var(--color-ink-muted)]">
                       Sheet:
@@ -1427,7 +1654,7 @@ export default function ComparePage({ onNavigate }) {
                       onChange={(e) => handleSheetChange(e.target.value)}
                       className="px-3 py-1.5 bg-[var(--color-surface)] border border-[var(--color-line)] rounded-[var(--radius-control)] text-xs font-mono font-semibold text-[var(--color-ink)] focus:outline-none focus:border-[var(--color-brand)]"
                     >
-                      {inspectData.available_sheets.map((sh) => (
+                      {(sheetScope === "selected" ? inspectData.scanned_sheets || [] : inspectData.available_sheets).map((sh) => (
                         <option key={sh} value={sh}>
                           {sh} ({inspectData.sheet_columns?.[sh]?.length || 0} cols)
                         </option>
@@ -1442,7 +1669,7 @@ export default function ComparePage({ onNavigate }) {
                 <Button
                   variant="primary"
                   icon={ArrowRightIcon}
-                  disabled={!file || isInspecting || !inspectData || scannedColumns.length === 0}
+                  disabled={!file || isInspecting || !inspectData || inspectData.list_only || (selectedReviewMode ? !inspectData.scanned_sheets?.length : scannedColumns.length === 0)}
                   onClick={() => setCurrentStep("MAPPING")}
                 >
                   Lanjut ke Tahap 2: Cek Kolom Excel
@@ -1460,7 +1687,18 @@ export default function ComparePage({ onNavigate }) {
       ════════════════════════════════════════════════════════════════════ */}
       {currentStep === "MAPPING" && inspectData && (
         <div className="space-y-6">
-          <div className="bg-[var(--color-surface)] rounded-[var(--radius-surface)] border border-[var(--color-line)] p-5 sm:p-6 space-y-6 font-sans shadow-[var(--shadow-card)]">
+          {selectedReviewMode && <div className="space-y-2">
+            <p className="text-xs text-[var(--color-ink-muted)]">Periksa preview dan mapping setiap sheet terpilih. {processingSheets.filter((name) => sheetReviews[name]?.status && sheetReviews[name].status !== "pending").length}/{processingSheets.length} sheet sudah ditentukan.</p>
+            <div role="tablist" aria-label="Sheet terpilih untuk ditinjau" className="flex flex-wrap gap-2">
+              {processingSheets.map((name, index) => <button key={name} id={`review-sheet-tab-${index}`} role="tab" type="button"
+                aria-selected={selectedSheet === name} aria-controls="selected-sheet-review-panel" disabled={submitting}
+                onClick={() => handleSheetChange(name)}
+                className={`px-3 py-2 rounded-[var(--radius-control)] border text-left text-xs ${selectedSheet === name ? "bg-[var(--color-brand)] text-white border-[var(--color-brand)]" : "bg-[var(--color-surface)] text-[var(--color-ink)] border-[var(--color-line)]"}`}>
+                <span className="block font-semibold">{name}</span><span className="block mt-0.5 opacity-80">{REVIEW_LABELS[sheetReviews[name]?.status || "pending"]}</span>
+              </button>)}
+            </div>
+          </div>}
+          <div id="selected-sheet-review-panel" role={selectedReviewMode ? "tabpanel" : undefined} aria-labelledby={selectedReviewMode ? `review-sheet-tab-${processingSheets.indexOf(selectedSheet)}` : undefined} className="bg-[var(--color-surface)] rounded-[var(--radius-surface)] border border-[var(--color-line)] p-5 sm:p-6 space-y-6 font-sans shadow-[var(--shadow-card)]">
             {/* Top File & Mapping Status Header */}
             <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4 pb-5 border-b border-[var(--color-line)]">
               <div className="space-y-2 min-w-0">
@@ -1545,6 +1783,16 @@ export default function ComparePage({ onNavigate }) {
                 </span>
               </div>
             </div>
+
+            {<InfopackHeaderPreview
+              key={selectedSheet}
+              sheetName={selectedSheet}
+              tableId={preparedUpload?.sheets?.find((sheet) => sheet.sheet_name === selectedSheet)?.table_id}
+              preview={preparedUpload ? undefined : inspectData?.sheet_previews?.[selectedSheet]}
+              disabled={submitting}
+              onDirtyChange={setHeaderPreviewDirty}
+              onApply={applyInfopackHeaderBounds}
+            />}
 
             {/* Filter Mode Buttons & Search */}
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -1717,7 +1965,7 @@ export default function ComparePage({ onNavigate }) {
           </div>
 
           {/* Step 2 Footer Actions */}
-          <div className="flex items-center justify-between pt-1">
+          <div className="flex flex-wrap items-start justify-between gap-3 pt-1">
             <Button
               variant="secondary"
               icon={ArrowLeftIcon}
@@ -1734,7 +1982,11 @@ export default function ComparePage({ onNavigate }) {
                     : "Sheet ini belum lengkap. Sheet lain yang cocok tetap diproses; sheet yang perlu mapping masuk Perlu Ditinjau."}
                 </p>
               )}
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                {selectedReviewMode && <>
+                  <Button variant="secondary" disabled={submitting} onClick={() => decideSelectedSheet("deferred")}>Tinjau nanti</Button>
+                  <Button variant="secondary" disabled={submitting || headerPreviewDirty || missingRequiredCount > 0 || scannedColumns.length === 0} onClick={() => decideSelectedSheet("confirmed")}>Konfirmasi sheet ini</Button>
+                </>}
                 <Button
                   variant="secondary"
                   disabled={submitting}
@@ -1745,10 +1997,10 @@ export default function ComparePage({ onNavigate }) {
                 <Button
                   variant="primary"
                   icon={ArrowRightIcon}
-                  disabled={submitting}
+                  disabled={submitting || (selectedReviewMode && (!selectionReviewed || headerPreviewDirty && sheetReviews[selectedSheet]?.status === "confirmed"))}
                   onClick={handleExecuteSave}
                 >
-                  Proses Semua Sheet
+                  {selectedReviewMode ? "Proses sheet terpilih" : "Proses Semua Sheet"}
                 </Button>
               </div>
             </div>

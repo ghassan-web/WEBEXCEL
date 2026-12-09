@@ -231,6 +231,18 @@ export async function confirmMasterUploadMapping(tableId, mapping) {
   return handleResponse(res);
 }
 
+export async function getInfopackHeaderPreview(tableId) {
+  const res = await fetch(`${BASE_URL}/api/master/tables/${tableId}/header-preview`, { headers: sessionHeaders() });
+  return handleResponse(res);
+}
+
+export async function reparseInfopackHeader(tableId, formData) {
+  const res = await fetch(`${BASE_URL}/api/master/tables/${tableId}/header-preview`, {
+    method: "POST", headers: sessionHeaders(), body: formData,
+  });
+  return handleResponse(res);
+}
+
 /** POST /api/master/tables/:tableId/skip — mark an unused sheet as skipped. */
 export async function skipMasterUploadSheet(tableId) {
   const res = await fetch(`${BASE_URL}/api/master/tables/${tableId}/skip`, {
@@ -405,5 +417,11 @@ export async function listCustomMatchingHistory(pov = "", limit = 50) {
   const res = await fetch(`${BASE_URL}/api/oscln/matching/history?${params}`, {
     headers: sessionHeaders(),
   });
+  return handleResponse(res);
+}
+
+export async function getOsCedantMatchingFields(tableName) {
+  const params = new URLSearchParams({ result_table: tableName });
+  const res = await fetch(`${BASE_URL}/api/oscln/matching/fields?${params}`, { headers: sessionHeaders() });
   return handleResponse(res);
 }

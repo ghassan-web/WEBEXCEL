@@ -1,6 +1,8 @@
+import OSCedantMatchTable from "../components/OSCedantMatchTable";
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import {
   getOsclnSources,
+  getOsCedantMatchingFields,
   previewCustomMatching,
   saveCustomMatching,
   listCustomMatchingHistory,
@@ -80,6 +82,24 @@ export default function OSCLNPage() {
   const [cedantFilter, setCedantFilter] = useState("");
   const [aggregateInternal, setAggregateInternal] = useState(true);
 
+  const fieldMatching = pov === "internal_vs_cedant" || pov === "cedant_vs_internal";
+  const [matchFields, setMatchFields] = useState(["loss_ref"]);
+  const [fieldOptions, setFieldOptions] = useState([]);
+  const [fieldLoading, setFieldLoading] = useState(false);
+  const [fieldError, setFieldError] = useState("");
+  const [amountMappingAvailable, setAmountMappingAvailable] = useState(false);
+  useEffect(() => {
+    let active = true;
+    setPreviewData(null); setActionError("");
+    setFieldOptions([]); setFieldError(""); setAmountMappingAvailable(false);
+    if (!fieldMatching || !selectedTable) { setFieldLoading(false); return () => {active=false;}; }
+    setFieldLoading(true);
+    getOsCedantMatchingFields(selectedTable).then(res => {
+      if (active) {setFieldOptions(res.fields || []); setAmountMappingAvailable(Boolean(res.outstanding_available));}
+    }).catch(err => {if (active) setFieldError(err.message);}).finally(() => {if (active) setFieldLoading(false);});
+    return () => {active=false;};
+  }, [selectedTable, fieldMatching, sources]);
+
   const [matchPairs, setMatchPairs] = useState([{ master_col: "", cedant_col: "" }]);
   const [masterOutstandingCol, setMasterOutstandingCol] = useState("");
   const [cedantOutstandingCol, setCedantOutstandingCol] = useState("");
@@ -151,7 +171,7 @@ export default function OSCLNPage() {
     const matchingType = allResultTables.filter(
       (t) => t.dataset_type === activePovMeta.datasetType
     );
-    return matchingType.length > 0 ? matchingType : allResultTables;
+    return matchingType;
   }, [allResultTables, activePovMeta.datasetType]);
 
   const filteredTables = useMemo(() => {
@@ -173,7 +193,7 @@ export default function OSCLNPage() {
 
   /* Auto-select first table & smart default columns when sources load or table changes */
   useEffect(() => {
-    if (!selectedTable && tablesForPov.length > 0) {
+    if (!tablesForPov.some(t => t.table_name === selectedTable) && tablesForPov.length > 0) {
       setSelectedTable(tablesForPov[0].table_name);
     }
   }, [tablesForPov, selectedTable]);
@@ -246,6 +266,7 @@ export default function OSCLNPage() {
   };
 
   const handleResetComparison = () => {
+    setMatchFields(["loss_ref"]);
     setMatchPairs([{ master_col: "", cedant_col: "" }]);
     setMasterOutstandingCol("");
     setCedantOutstandingCol("");
@@ -266,7 +287,7 @@ export default function OSCLNPage() {
     reporting_month: reportingMonth ? Number(reportingMonth) : null,
     reporting_year: reportingYear ? Number(reportingYear) : null,
     cedant_filter: cedantFilter.trim() || null,
-    match_pairs: matchPairs.filter((p) => p.master_col && p.cedant_col),
+    ...(fieldMatching ? { match_fields: matchFields.filter(Boolean) } : { match_pairs: matchPairs.filter((p) => p.master_col && p.cedant_col) }),
     master_outstanding_col: masterOutstandingCol || null,
     cedant_outstanding_col: cedantOutstandingCol || null,
     aggregate_internal: aggregateInternal,
@@ -279,8 +300,8 @@ export default function OSCLNPage() {
       setActionError("Pilih tabel database cedant terlebih dahulu.");
       return;
     }
-    if (payload.match_pairs.length === 0) {
-      setActionError("Pilih minimal satu pasangan Kolom Master = Kolom Cedant.");
+    if (fieldMatching ? !payload.match_fields.length || matchFields.some(f => !f) : payload.match_pairs.length === 0) {
+      setActionError(fieldMatching ? "Pilih minimal satu field pencocokan." : "Pilih minimal satu pasangan Kolom Master = Kolom Cedant.");
       return;
     }
     setComparing(true);
@@ -300,7 +321,7 @@ export default function OSCLNPage() {
 
   const handleSaveMatching = async () => {
     const payload = buildPayload();
-    if (!payload.result_table || payload.match_pairs.length === 0) {
+    if (!payload.result_table || (fieldMatching ? true : payload.match_pairs.length === 0)) {
       setActionError("Jalankan atau lengkapi konfigurasi pencocokkan terlebih dahulu.");
       return;
     }
@@ -331,6 +352,8 @@ export default function OSCLNPage() {
     }
   };
 
+  useEffect(() => {setPreviewData(null);}, [pov, reportingMonth, reportingYear, cedantFilter, matchFields]);
+
   /* ── Filtered Preview Rows ── */
   const filteredPreviewRows = useMemo(() => {
     const rows = previewData?.rows || [];
@@ -354,8 +377,8 @@ export default function OSCLNPage() {
   );
 
   const visibleBaseCols = useMemo(
-    () => (previewData?.base_columns || []).slice(0, 12),
-    [previewData]
+    () => fieldMatching ? (previewData?.base_columns || []) : (previewData?.base_columns || []).slice(0, 12),
+    [previewData, fieldMatching]
   );
 
   /* ── Filtered History for Summary & 4 POV tabs ── */
@@ -453,7 +476,7 @@ export default function OSCLNPage() {
                   </h2>
                 </div>
                 <p className="text-xs text-[var(--color-ink-muted)] mt-1">
-                  Pilih POV, tabel hasil cedant di <code className="font-mono">hasil_rekonsiliasi</code>, lalu pasangkan kolom bebas untuk pencocokkan &amp; hitung selisih Outstanding.
+                  Pilih POV, tabel hasil cedant di <code className="font-mono">hasil_rekonsiliasi</code>, lalu pilih field pencocokan untuk membandingkan Outstanding.
                 </p>
               </div>
 
@@ -604,6 +627,29 @@ export default function OSCLNPage() {
               </div>
             </div>
 
+            {fieldMatching ? (
+              <div className="rounded-xl border border-[var(--color-line)] bg-[var(--color-surface-sunken)]/40 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-bold">Field Pencocokan</span>
+                  <span className="text-xs text-[var(--color-ink-muted)]">Kolom kedua sisi mengikuti mapping tersimpan</span>
+                </div>
+                {fieldLoading && <p className="text-xs">Memuat field dari mapping…</p>}
+                {fieldError && <p role="alert" className="text-xs text-[var(--color-danger)]">{fieldError}</p>}
+                {matchFields.map((field,index) => (
+                  <div key={index} className="flex items-center gap-2">
+                    <select aria-label={`Field pencocokan ${index+1}`} value={field} disabled={fieldLoading} onChange={e => {setMatchFields(previous => previous.map((f,i) => i === index ? e.target.value : f)); setPreviewData(null);}} className="w-full md:max-w-lg h-9 px-3 rounded-[var(--radius-control)] border border-[var(--color-line)] bg-white text-xs">
+                      <option value="">Pilih field pencocokan…</option>
+                      {fieldOptions.map(option => <option key={option.value} value={option.value} disabled={!option.available || matchFields.some((f,i) => i !== index && f === option.value)}>{option.label}{!option.available ? " — mapping belum tersedia" : ""}</option>)}
+                    </select>
+                    {matchFields.length > 1 && <button type="button" aria-label={`Hapus field ${index+1}`} onClick={() => {setMatchFields(previous => previous.filter((_,i) => i !== index)); setPreviewData(null);}} className="h-9 w-9 rounded border border-[var(--color-line)] flex items-center justify-center"><TrashIcon className="h-4 w-4" /></button>}
+                  </div>
+                ))}
+                <Button variant="secondary" size="xs" disabled={fieldLoading || matchFields.length >= fieldOptions.filter(o => o.available).length} onClick={() => {setMatchFields(previous => [...previous,""]); setPreviewData(null);}}><PlusIcon className="h-3.5 w-3.5" />Tambah Pencocokan</Button>
+                <p className="text-xs text-[var(--color-ink-muted)]">Semua field yang dipilih harus cocok (AND). Cedant dan periode selalu dibatasi otomatis.</p>
+                <div className="border-t border-[var(--color-line)] pt-3 text-xs">Nominal: Outstanding cedant dibandingkan dengan NET internal. Selisih IDR menggunakan kurs internal sesuai currency dan periode.</div>
+                {!fieldLoading && !fieldError && !amountMappingAvailable && <p role="alert" className="text-xs text-[var(--color-danger)]">Mapping Outstanding cedant atau NET internal belum tersedia.</p>}
+              </div>
+            ) : (<>
             {/* Row 2: Dynamic Field Matching Pairs (Pilih Kolom Master = Pilih Kolom Cedant) */}
             <div className="rounded-xl border border-[var(--color-line)] bg-[var(--color-surface-sunken)]/40 p-4 space-y-3">
               <div className="flex items-center justify-between">
@@ -749,6 +795,8 @@ export default function OSCLNPage() {
               </label>
             </div>
 
+            </>)}
+
             {/* Error / Success Messages */}
             {actionError && (
               <div className="flex items-center gap-2 p-3 rounded-xl bg-[var(--color-danger-soft)] border border-[var(--color-danger)]/25 text-xs text-[var(--color-danger)]">
@@ -778,14 +826,14 @@ export default function OSCLNPage() {
               <Button
                 variant="primary"
                 onClick={handleCompare}
-                disabled={comparing || !sources?.fsi_connected || !selectedTable}
+                disabled={comparing || !sources?.fsi_connected || !selectedTable || (fieldMatching && (fieldLoading || Boolean(fieldError) || !amountMappingAvailable || matchFields.some(f => !fieldOptions.some(o => o.value === f && o.available))))}
               >
                 {comparing ? "Membandingkan..." : "Bandingkan Data"}
               </Button>
               <Button
                 variant="secondary"
                 onClick={handleSaveMatching}
-                disabled={saving || !previewData}
+                disabled={fieldMatching || saving || !previewData}
                 className="!border-emerald-600 !bg-emerald-600 !text-white hover:!bg-emerald-700 disabled:opacity-40"
               >
                 {saving ? "Menyimpan..." : "Update Data Matching"}
@@ -793,12 +841,13 @@ export default function OSCLNPage() {
             </div>
           </Card>
 
+          {previewData?.summary?.truncated && <p className="text-xs text-[var(--color-ink-muted)]">Preview memuat {previewData.rows.length.toLocaleString("id-ID")} dari {previewData.total_rows.toLocaleString("id-ID")} baris hasil. Ringkasan dihitung dari seluruh hasil, bukan hanya preview.</p>}
           {/* ── KPI Summary & Result Table (after Bandingkan Data) ── */}
           {previewData && (
             <>
               <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
                 <MetricTile
-                  label="Total Matched (ADA)"
+                  label={fieldMatching ? "Pasangan MATCHING" : "Total Matched (ADA)"}
                   value={(previewData.summary.total_matched || 0).toLocaleString("id-ID")}
                   hint={`Match Rate ${previewData.summary.match_rate_pct}%`}
                   accent="valid"
@@ -816,14 +865,14 @@ export default function OSCLNPage() {
                   accent="danger"
                 />
                 <MetricTile
-                  label="Total Master OS"
-                  value={fmtCurrency(previewData.summary.total_master_outstanding)}
+                  label={fieldMatching ? "Total NET Internal (IDR)" : "Total Master OS"}
+                  value={fmtCurrency(fieldMatching ? previewData.summary.total_master_outstanding_idr : previewData.summary.total_master_outstanding)}
                   hint={previewData.summary.master_outstanding_col || "—"}
                 />
                 <MetricTile
-                  label="Total Selisih (Variance)"
-                  value={fmtCurrency(previewData.summary.total_variance)}
-                  hint={`Cedant OS: ${fmtCurrency(previewData.summary.total_cedant_outstanding)}`}
+                  label={fieldMatching ? "Total Selisih (IDR)" : "Total Selisih (Variance)"}
+                  value={fmtCurrency(fieldMatching ? previewData.summary.total_variance_idr : previewData.summary.total_variance)}
+                  hint={`Cedant OS${fieldMatching ? " (IDR)" : ""}: ${fmtCurrency(fieldMatching ? previewData.summary.total_cedant_outstanding_idr : previewData.summary.total_cedant_outstanding)}`}
                   accent={previewData.summary.total_variance === 0 ? "valid" : "danger"}
                 />
               </div>
@@ -877,6 +926,7 @@ export default function OSCLNPage() {
                   </div>
                 </div>
 
+                {fieldMatching ? <OSCedantMatchTable rows={pagedPreviewRows} columns={previewData.base_columns} summary={previewData.summary} previewRows={previewData.rows} /> : (<>
                 <div className="overflow-x-auto table-scroll">
                   <table className="min-w-full text-xs border-collapse">
                     <thead>
@@ -926,7 +976,7 @@ export default function OSCLNPage() {
                                       : "bg-[var(--color-danger-soft)] text-[var(--color-danger)] border-[var(--color-danger)]/25"
                                   }`}
                                 >
-                                  {isAda ? (hasDiff ? "ADA (SELISIH)" : "ADA") : "TIDAK ADA"}
+                                  {fieldMatching ? row.flag_match : isAda ? (hasDiff ? "ADA (SELISIH)" : "ADA") : "TIDAK ADA"}
                                 </span>
                               </td>
                               <td className="px-3 py-2 font-mono font-semibold text-[var(--color-ink)] whitespace-nowrap">
@@ -963,6 +1013,8 @@ export default function OSCLNPage() {
                     </tbody>
                   </table>
                 </div>
+
+                </>)}
 
                 {totalPreviewPages > 1 && (
                   <div className="px-4 py-3 border-t border-[var(--color-line)] flex items-center justify-between text-xs text-[var(--color-ink-muted)]">

@@ -1,4 +1,7 @@
 import { useState, useEffect, useCallback } from "react";
+import { sheetFixedValues } from "../utils/sheetClassCode";
+import ClassCodeSource from "../components/ClassCodeSource";
+import InfopackHeaderPreview from "../components/InfopackHeaderPreview";
 import {
   getActivityLogHeaders,
   getActivityLogFiles,
@@ -7,6 +10,7 @@ import {
   skipMasterUploadSheet,
   deleteActivityLogFile,
   getMasterData,
+  reparseInfopackHeader,
 } from "../services/api";
 import { Badge, Button, Card, MetricTile, PageHeader } from "../components/ui";
 import {
@@ -81,6 +85,9 @@ function ReviewUploadModal({
   onConfirm,
   onSkip,
   onClose,
+  headerDirty,
+  onHeaderDirty,
+  onHeaderApply,
 }) {
   const fields = (mappingData?.field_catalog || []).filter(
     (field) =>
@@ -153,6 +160,11 @@ function ReviewUploadModal({
 
           {!loading && mappingData && (
             <>
+              {<InfopackHeaderPreview
+                key={selectedSheet?.table_id} tableId={selectedSheet?.table_id}
+                sheetName={selectedSheet?.sheet_name} preview={mappingData.header_preview}
+                disabled={saving} onDirtyChange={onHeaderDirty} onApply={onHeaderApply}
+              />}
               {mappingData.total_rows === 0 && (
                 <p className="text-xs text-[var(--color-ink-muted)]">
                   Sheet ini tidak memiliki baris data.
@@ -179,6 +191,7 @@ function ReviewUploadModal({
                           <span className="text-[var(--color-danger)]">Wajib</span>
                         )}
                       </span>
+                      {['class_code','cob','currency'].includes(field.field_name) ? <ClassCodeSource kind={field.field_name==='currency'?'currency':'class'} key={selectedSheet?.table_id} sheetName={selectedSheet?.sheet_name} value={mapping?.[field.field_name]||''} disabled={saving} onChange={value=>onChangeMapping(field.field_name,value)} options={candidates.map(c=>({value:c.header,label:sourceHeaderLabel(c),disabled:usedHeaders.has(String(c.header).trim().toLowerCase())}))} /> : (
                       <select
                         value={mapping?.[field.field_name] || ""}
                         onChange={(event) => onChangeMapping(field.field_name, event.target.value)}
@@ -200,6 +213,7 @@ function ReviewUploadModal({
                           );
                         })}
                       </select>
+                      )}
                       {selected?.sample_values?.length > 0 && (
                         <span className="block mt-1 text-[10px] text-[var(--color-ink-muted)] truncate">
                           Contoh: {selected.sample_values.slice(0, 3).join(", ")}
@@ -239,7 +253,7 @@ function ReviewUploadModal({
             variant="primary"
             onClick={onConfirm}
             loading={saving}
-            disabled={loading || !mappingData || missingRequired}
+            disabled={loading || !mappingData || missingRequired || headerDirty}
           >
             Simpan & Proses
           </Button>
@@ -556,6 +570,7 @@ export default function ActivityLogPage({ initialTab }) {
   const [reviewMapping, setReviewMapping] = useState({});
   const [reviewLoading, setReviewLoading] = useState(false);
   const [reviewSaving, setReviewSaving] = useState(false);
+  const [reviewHeaderDirty, setReviewHeaderDirty] = useState(false);
   const [reviewError, setReviewError] = useState("");
   const [toast,       setToast]       = useState(null);
   const [error,       setError]       = useState(null);
@@ -604,6 +619,7 @@ export default function ActivityLogPage({ initialTab }) {
   };
 
   const loadReviewSheet = async (sheet) => {
+    setReviewHeaderDirty(false);
     setReviewSheet(sheet);
     setReviewData(null);
     setReviewMapping({});
@@ -634,8 +650,25 @@ export default function ActivityLogPage({ initialTab }) {
     await loadReviewSheet(pendingSheets[0]);
   };
 
+  const applyReviewHeader = async (first, last, sourceFile, password, dataRanges) => {
+    setReviewSaving(true);
+    try {
+    const fd = new FormData();
+    fd.append("header_start_row", first); fd.append("header_end_row", last);
+    dataRanges.forEach(([a,b]) => {fd.append("data_start_rows", a); fd.append("data_end_rows", b);});
+    if (sourceFile) fd.append("file", sourceFile);
+    if (password) fd.append("excel_password", password);
+    const result = await reparseInfopackHeader(reviewSheet.table_id, fd);
+    setReviewData(result);
+    setReviewMapping(previous => ({...(result.suggested_mapping||{}),...sheetFixedValues(previous)}));
+    setReviewHeaderDirty(false);
+    return result;
+    } finally { setReviewSaving(false); }
+  };
+
   const handleFinishReview = async (skip = false) => {
     if (!reviewFile || !reviewSheet) return;
+    if (!skip && reviewHeaderDirty) return;
     if (
       skip
       && !window.confirm(`Tandai sheet "${reviewSheet.sheet_name}" sebagai tidak dipakai?`)
@@ -998,6 +1031,9 @@ export default function ActivityLogPage({ initialTab }) {
           selectedSheet={reviewSheet}
           mappingData={reviewData}
           mapping={reviewMapping}
+          headerDirty={reviewHeaderDirty}
+          onHeaderDirty={setReviewHeaderDirty}
+          onHeaderApply={applyReviewHeader}
           loading={reviewLoading}
           saving={reviewSaving}
           error={reviewError}

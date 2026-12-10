@@ -437,7 +437,9 @@ def _select_header_row(raw: pd.DataFrame, max_scan: int = 40) -> int:
     return int(best_row)
 
 
-def _hierarchical_header_rows(raw: pd.DataFrame) -> tuple[int, int]:
+def _hierarchical_header_rows(
+    raw: pd.DataFrame, *, infopack_headers: bool = False
+) -> tuple[int, int]:
     header_start = _select_header_row(raw)
     header_end = header_start
 
@@ -447,7 +449,28 @@ def _hierarchical_header_rows(raw: pd.DataFrame) -> tuple[int, int]:
             for value in raw.iloc[row_index].tolist()
             if not pd.isna(value) and str(value).strip()
         ]
-        if any(re.search(r"\d", value) for value in values):
+        if infopack_headers:
+            # Labels such as "1st Surplus" and "100%" are headers, not data.
+            # Real dates/numeric cells mark the start of the claim rows.
+            cells = raw.iloc[row_index].tolist()
+            if any(
+                not pd.isna(value)
+                and (
+                    isinstance(value, (Number, date, datetime))
+                    or re.fullmatch(r"[-+]?\d[\d,.\s]*", str(value).strip())
+                    or re.search(r"\d{1,4}[-/]\d{1,2}[-/]\d{1,4}", str(value))
+                )
+                for value in cells
+            ):
+                return []
+            if not any(re.search(
+                r"\b(qs|qts|quota|surplus|spreading|retention|settled|paid|os|"
+                r"outstanding|incurred|claim|loss|policy|insured|currency|share|"
+                r"amount|gross|date|from|expiry|balance|reserve)\b",
+                value, re.IGNORECASE,
+            ) for value in values):
+                return []
+        elif any(re.search(r"\d", value) for value in values):
             return []
         placeholders = {"-", "–", "—", "―", "nil", "n/a", "na", "none"}
         return [
@@ -617,6 +640,7 @@ def _read_excel_with_header_row(
     sheet_name: Optional[str] = None,
     excel_file: Optional[pd.ExcelFile] = None,
     support_hierarchical_headers: bool = False,
+    infopack_headers: bool = False,
 ) -> Tuple[pd.DataFrame, str, int]:
     """
     Read an Excel file into a DataFrame.
@@ -638,7 +662,9 @@ def _read_excel_with_header_row(
         if raw.empty:
             return pd.DataFrame(), target, 0
         if support_hierarchical_headers:
-            header_start, header_row = _hierarchical_header_rows(raw)
+            header_start, header_row = _hierarchical_header_rows(
+                raw, infopack_headers=infopack_headers
+            )
             header_values = _combined_header_values(
                 raw,
                 header_start,
@@ -1113,7 +1139,9 @@ def ingest_excel(
     }
 
 
-def _ingest_excel_raw_openpyxl(workbook, sheet_name: Optional[str]) -> dict:
+def _ingest_excel_raw_openpyxl(
+    workbook, sheet_name: Optional[str], *, infopack_headers: bool = False
+) -> dict:
     target = (
         sheet_name
         if sheet_name and sheet_name in workbook.sheetnames
@@ -1154,7 +1182,9 @@ def _ingest_excel_raw_openpyxl(workbook, sheet_name: Optional[str]) -> dict:
         }
     preview_rows = [row[:preview_width] for row in preview_rows]
     preview_frame = pd.DataFrame(preview_rows)
-    header_start, header_row = _hierarchical_header_rows(preview_frame)
+    header_start, header_row = _hierarchical_header_rows(
+        preview_frame, infopack_headers=infopack_headers
+    )
     sheet_metadata = _extract_sheet_metadata(preview_rows, header_start)
     header_values = _combined_header_values(
         preview_frame,
@@ -1211,6 +1241,10 @@ def ingest_excel_raw(
     file_bytes: bytes,
     sheet_name: Optional[str] = None,
     decrypt_password: bool = False,
+    *,
+    infopack_headers: bool = False,
+    header_start_row: Optional[int] = None,
+    header_end_row: Optional[int] = None,
 ) -> dict:
     """Read one sheet without deduplicating rows and retain their Excel row numbers."""
     source_bytes = (
@@ -1218,6 +1252,8 @@ def ingest_excel_raw(
         if decrypt_password
         else file_bytes
     )
+    if infopack_headers:
+        return read_infopack_sheet(source_bytes, sheet_name, header_start_row=header_start_row, header_end_row=header_end_row)
     if _get_engine(source_bytes) == "openpyxl":
         source_bytes = _trim_empty_excel_cells(source_bytes)
         workbook = openpyxl.load_workbook(
@@ -1226,13 +1262,16 @@ def ingest_excel_raw(
             data_only=True,
         )
         try:
-            return _ingest_excel_raw_openpyxl(workbook, sheet_name)
+            return _ingest_excel_raw_openpyxl(
+                workbook, sheet_name, infopack_headers=infopack_headers
+            )
         finally:
             workbook.close()
     df, actual_sheet, header_row = _read_excel_with_header_row(
         source_bytes,
         sheet_name,
         support_hierarchical_headers=True,
+        infopack_headers=infopack_headers,
     )
     headers = [str(column) for column in df.columns]
     rows = []
@@ -1262,11 +1301,32 @@ def ingest_excel_raw(
     }
 
 
-def iter_ingest_excel_raw_sheets(file_bytes: bytes, sheet_names: list[str]):
+def iter_ingest_excel_raw_sheets(
+    file_bytes: bytes, sheet_names: list[str], *, infopack_headers: bool = False,
+    header_ranges: Optional[dict] = None,
+):
     """Read multiple raw sheets while opening an openpyxl workbook only once."""
+    if infopack_headers:
+        workbook, _ = _open_excel_file(file_bytes)
+        try:
+            for name in sheet_names:
+                bounds = (header_ranges or {}).get(name, {})
+                yield name, read_infopack_sheet(file_bytes, name, excel_file=workbook, **bounds)
+        finally:
+            workbook.close()
+        return
+    if header_ranges:
+        for sheet_name in sheet_names:
+            if sheet_name in header_ranges:
+                yield sheet_name, read_infopack_sheet(file_bytes, sheet_name, **header_ranges[sheet_name])
+            else:
+                yield sheet_name, ingest_excel_raw(file_bytes, sheet_name)
+        return
     if _get_engine(file_bytes) != "openpyxl":
         for sheet_name in sheet_names:
-            yield sheet_name, ingest_excel_raw(file_bytes, sheet_name)
+            yield sheet_name, ingest_excel_raw(
+                file_bytes, sheet_name, infopack_headers=infopack_headers
+            )
         return
 
     file_bytes = _trim_empty_excel_cells(file_bytes)
@@ -1277,7 +1337,9 @@ def iter_ingest_excel_raw_sheets(file_bytes: bytes, sheet_names: list[str]):
     )
     try:
         for sheet_name in sheet_names:
-            yield sheet_name, _ingest_excel_raw_openpyxl(workbook, sheet_name)
+            yield sheet_name, _ingest_excel_raw_openpyxl(
+                workbook, sheet_name, infopack_headers=infopack_headers
+            )
     finally:
         workbook.close()
 
@@ -1536,7 +1598,43 @@ def compare_dataframes(
     }
 
 
-def inspect_excel_workbook(file_bytes: bytes, password: str | None = None) -> dict:
+def read_infopack_sheet(file_bytes, sheet_name, *, header_start_row=None, header_end_row=None, data_ranges=None, excel_file=None):
+    from .infopack_headers import merge_ranges, parse_frame
+    owns_workbook = excel_file is None
+    workbook = excel_file if excel_file is not None else _open_excel_file(file_bytes)[0]
+    try:
+        target = sheet_name or workbook.sheet_names[0]
+        if target not in workbook.sheet_names:
+            raise ValueError(f"Sheet '{target}' tidak ditemukan pada workbook.")
+        raw = pd.read_excel(workbook, sheet_name=target, header=None, dtype=object)
+        merges = merge_ranges(file_bytes, workbook, target)
+        parsed = parse_frame(raw, merges, _select_header_row, header_start_row, header_end_row, data_ranges)
+        parsed['sheet'] = target
+        parsed['sheet_metadata'] = _extract_sheet_metadata(raw.fillna('').values.tolist(), parsed.get('header_start_row', 1)-1)
+        return parsed
+    finally:
+        if owns_workbook:
+            workbook.close()
+
+
+def select_workbook_sheets(available_sheets: list[str], requested_sheets: Optional[list[str]] = None) -> list[str]:
+    """Validate an explicit selection; None preserves the all-sheet workflow."""
+    if requested_sheets is None:
+        return list(available_sheets)
+    if not requested_sheets or any(not isinstance(name, str) or not name.strip() for name in requested_sheets):
+        raise ValueError("Pilih minimal satu sheet untuk diproses.")
+    unknown = [name for name in requested_sheets if name not in available_sheets]
+    if unknown:
+        raise ValueError(f"Sheet tidak ditemukan pada workbook: {', '.join(unknown)}")
+    return [name for name in available_sheets if name in requested_sheets]
+
+
+def inspect_excel_workbook(
+    file_bytes: bytes, password: str | None = None, *, infopack_headers: bool = False,
+    sheet_names: Optional[list[str]] = None, list_only: bool = False,
+    header_start_row: Optional[int] = None, header_end_row: Optional[int] = None,
+    data_ranges=None,
+) -> dict:
     """
     Scan seluruh sheet pada file Excel untuk mengekstrak:
     - daftar sheet yang tersedia (`available_sheets`)
@@ -1548,18 +1646,42 @@ def inspect_excel_workbook(file_bytes: bytes, password: str | None = None) -> di
     if is_excel_encrypted(file_bytes):
         file_bytes = read_excel_with_password(file_bytes, password=password).getvalue()
     workbook, _ = _open_excel_file(file_bytes)
-    sheets = list(workbook.sheet_names)
+    available_sheets = list(workbook.sheet_names)
+    try:
+        sheets = select_workbook_sheets(available_sheets, sheet_names)
+    except ValueError:
+        workbook.close()
+        raise
+    if list_only:
+        workbook.close()
+        return {
+            "available_sheets": available_sheets, "default_sheet": "",
+            "sheet_columns": {}, "sheet_samples": {}, "sheet_row_counts": {},
+            "scanned_sheets": [], "list_only": True,
+        }
     sheet_columns: dict[str, list[str]] = {}
     sheet_samples: dict[str, dict[str, str]] = {}
     sheet_row_counts: dict[str, int] = {}
+    sheet_previews = {}
+    if infopack_headers and (header_start_row is not None or header_end_row is not None) and len(sheets) != 1:
+        workbook.close()
+        raise ValueError("Pilih satu sheet untuk mengubah batas header.")
 
     for s in sheets:
         try:
+            if infopack_headers:
+                parsed = read_infopack_sheet(file_bytes, s, header_start_row=header_start_row, header_end_row=header_end_row, data_ranges=data_ranges, excel_file=workbook)
+                sheet_columns[s] = parsed['columns']
+                sheet_row_counts[s] = parsed['total_rows']
+                sheet_samples[s] = parsed['rows'][0]['data'] if parsed['rows'] else {}
+                sheet_previews[s] = parsed['header_preview']
+                continue
             df, _, _ = _read_excel_with_header_row(
                 file_bytes,
                 s,
                 workbook,
                 support_hierarchical_headers=True,
+                infopack_headers=infopack_headers,
             )
             clean_cols = []
             for column in df.columns:
@@ -1590,7 +1712,11 @@ def inspect_excel_workbook(file_bytes: bytes, password: str | None = None) -> di
                             break
                     sample_dict[col] = val_found
             sheet_samples[s] = sample_dict
+            sheet_previews[s] = read_infopack_sheet(file_bytes, s, excel_file=workbook)['header_preview']
         except Exception:
+            if infopack_headers:
+                workbook.close()
+                raise
             sheet_columns[s] = []
             sheet_samples[s] = {}
             sheet_row_counts[s] = 0
@@ -1603,10 +1729,13 @@ def inspect_excel_workbook(file_bytes: bytes, password: str | None = None) -> di
     default_sheet = nonempty_sheets[0] if nonempty_sheets else (sheets[0] if sheets else "")
 
     return {
-        "available_sheets": sheets,
+        "available_sheets": available_sheets,
+        "scanned_sheets": sheets,
+        "list_only": False,
         "default_sheet":    default_sheet,
         "sheet_columns":    sheet_columns,
         "sheet_samples":    sheet_samples,
         "sheet_row_counts": sheet_row_counts,
+        "sheet_previews": sheet_previews,
     }
 

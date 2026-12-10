@@ -26,6 +26,9 @@ from ..models import (
     OsclnSnapshot, OsclnRow,
 )
 from ..services.excel_service import ingest_csv
+from ..models.database import webos_table
+from ..services.infopack_matching_db import fields_response as infopack_fields_response, run_infopack_preview
+from ..services.os_cedant_mapping import field_plan, source_columns, describe_fields, run_preview
 
 router = APIRouter(prefix="/api/oscln", tags=["oscln"])
 logger = logging.getLogger(__name__)
@@ -638,6 +641,17 @@ def get_matching_sources(
     }
 
 
+@router.get("/matching/fields", summary="Field matching OS Cedant berdasarkan mapping tersimpan")
+def os_cedant_matching_fields(result_table: str = Query(...), db: Session = Depends(get_db), fsi_db: Optional[Session] = Depends(get_fsi_db), session_id: str = Depends(get_session_id)):
+    if fsi_db is None:
+        raise HTTPException(status_code=503, detail="Koneksi internal belum tersedia.")
+    if result_table.startswith('webos_claim_infopack_'):
+        return infopack_fields_response(db,fsi_db,result_table,result_schema=RESULT_SCHEMA,webos_table=webos_table,list_columns=_list_table_columns,fsi_schema=FSI_DB_SCHEMA,fsi_table=FSI_OSCLN_TABLE)
+    plan = field_plan(db, fsi_db, result_table, result_schema=RESULT_SCHEMA, webos_table=webos_table, list_columns=_list_table_columns)
+    columns = source_columns(_list_table_columns(fsi_db, FSI_DB_SCHEMA, FSI_OSCLN_TABLE))
+    return {"fields": describe_fields(plan, columns), "cedant_name": plan['company']['cedant_name'], "outstanding_available": bool(plan['external'].get('outstanding') and columns.get('outstanding'))}
+
+
 def _execute_custom_matching(
     db: Session,
     fsi_db: Optional[Session],
@@ -693,6 +707,16 @@ def _execute_custom_matching(
 
     ext_cols = _list_table_columns(db, RESULT_SCHEMA, result_table)
     ext_col_names = {c["name"] for c in ext_cols}
+
+    if pov in {'internal_vs_infopack','infopack_vs_internal'}:
+        return run_infopack_preview(db,fsi_db,{**payload,'pov':pov},result_schema=RESULT_SCHEMA,webos_table=webos_table,list_columns=_list_table_columns,fsi_schema=FSI_DB_SCHEMA,fsi_table=FSI_OSCLN_TABLE,limit=preview_limit)
+
+    if "match_fields" in payload:
+        if pov not in {"internal_vs_cedant", "cedant_vs_internal"}:
+            raise HTTPException(status_code=422, detail="Matching berbasis field ini khusus OS Cedant.")
+        plan = field_plan(db, fsi_db, result_table, result_schema=RESULT_SCHEMA, webos_table=webos_table, list_columns=_list_table_columns)
+        safe_payload = {**payload, "pov": pov, "_fsi_column_names": sorted(fsi_col_names)}
+        return run_preview(db, fsi_db, safe_payload, plan=plan, internal_columns=source_columns(fsi_cols), fsi_schema=FSI_DB_SCHEMA, fsi_table=FSI_OSCLN_TABLE, webos_table=webos_table, limit=preview_limit)
 
     raw_pairs = payload.get("match_pairs") or []
     if not isinstance(raw_pairs, list) or not raw_pairs:
@@ -1005,6 +1029,11 @@ def save_custom_matching(
             status_code=422,
             detail="Tabel comparison_jobs / comparison_results belum tersedia pada database ini.",
         )
+    if pov in {'internal_vs_infopack','infopack_vs_internal'}:
+        return run_infopack_preview(db,fsi_db,{**payload,'pov':pov},result_schema=RESULT_SCHEMA,webos_table=webos_table,list_columns=_list_table_columns,fsi_schema=FSI_DB_SCHEMA,fsi_table=FSI_OSCLN_TABLE,limit=preview_limit)
+
+    if "match_fields" in payload:
+        raise HTTPException(status_code=409, detail="Mode ini baru tersedia untuk Bandingkan Data. Penyimpanan matching belum diaktifkan.")
     outcome = _execute_custom_matching(db, fsi_db, payload, preview_limit=None)
     s = outcome["summary"]
     all_rows = outcome["all_rows"] or []

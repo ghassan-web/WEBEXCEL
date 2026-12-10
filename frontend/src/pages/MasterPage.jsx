@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { getMasterData, getColumnMappings, exportMasterCsv } from "../services/api";
+import MasterCorrections from "../components/MasterCorrections";
 import { PageHeader, Button, Badge } from "../components/ui";
 import {
   ArrowDownTrayIcon,
@@ -25,14 +26,15 @@ const CORE_FILTERS = {
     { key: "dol", label: "Date of Loss", placeholder: "YYYY-MM-DD atau tahun..." },
     { key: "currency", label: "Currency", placeholder: "IDR / USD..." },
     { key: "outstanding", label: "Outstanding", placeholder: "Cari outstanding..." },
+    { key: "class_code", label: "Class Code", placeholder: "Cari class code..." },
+    { key: "period", label: "Periode", placeholder: "Bulan/Tahun..." },
   ],
   infopack: [
     { key: "cedant_code", label: "Cedant Code", placeholder: "Kode cedant..." },
     { key: "cedant_name", label: "Cedant Name", placeholder: "Nama cedant..." },
     { key: "dol", label: "Date of Loss", placeholder: "YYYY-MM-DD..." },
-    { key: "cob", label: "COB", placeholder: "Cari COB..." },
+    { key: "loss_ref", label: "Loss Ref", placeholder: "Cari loss ref..." },
     { key: "gross", label: "Gross", placeholder: "Cari nilai gross..." },
-    { key: "tsi", label: "TSI", placeholder: "Cari nilai TSI..." },
     { key: "class_code", label: "Class Code", placeholder: "Cari class code..." },
     { key: "title", label: "Insured / Title", placeholder: "Cari insured..." },
     { key: "period", label: "Periode", placeholder: "Bulan/Tahun..." },
@@ -58,6 +60,10 @@ export default function MasterPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [exporting, setExporting] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [correction, setCorrection] = useState(null);
+  const [correctionMessage, setCorrectionMessage] = useState('');
+  useEffect(()=>{setEditing(false);setCorrection(null);setCorrectionMessage('');},[activeTab,selectedCedant]);
 
   const tipeData = activeTab === "os" ? "OS Cedant" : "Infopack";
 
@@ -439,6 +445,8 @@ export default function MasterPage() {
         </div>
       )}
 
+      {correctionMessage && <p role="status" className="text-sm text-[var(--color-brand)]">{correctionMessage}</p>}
+      {correction && <MasterCorrections key={`${activeTab}-${correction.row?.id || 'bulk'}-${correction.row?.field || ''}`} dataset={activeTab==='os'?'OS CEDANT':'INFOPACK'} cedant={selectedCedant} options={cedantOptions} row={correction.row} onClose={()=>setCorrection(null)} onSaved={count=>{setCorrectionMessage(`${count} baris diperbarui. Jalankan ulang matching untuk memakai koreksi.`);load();}} />}
       {/* Main Data Card */}
       <div className="relative bg-[var(--color-surface)] rounded-[var(--radius-surface)] border border-[var(--color-line)] shadow-[var(--shadow-card)]">
         {/* Card Toolbar */}
@@ -466,6 +474,7 @@ export default function MasterPage() {
             )}
           </div>
 
+          {columnView==='core' && <div className="flex gap-2"><Button variant="secondary" size="xs" onClick={()=>setEditing(v=>!v)}>{editing?'Selesai edit':'Edit data'}</Button><Button variant="secondary" size="xs" onClick={()=>setCorrection({})}>Cari & Ganti</Button></div>}
           {/* Search Input */}
           <div className="relative flex items-center gap-2">
             <div className="relative">
@@ -577,149 +586,23 @@ export default function MasterPage() {
           {columnView === "core" ? (
             /* ── MODE 1: CORE DB COLUMNS ── */
             <table className="min-w-full text-xs sm:text-[13px] border-collapse">
-              <thead>
-                <tr className="border-b border-[var(--color-line)] bg-[var(--color-surface-sunken)] text-[var(--color-ink-muted)] text-[11px] uppercase font-bold tracking-wider">
-                  {activeTab === "os" ? (
-                    <>
-                      <th className="px-4 py-3 text-left whitespace-nowrap">Loss Ref</th>
-                      <th className="px-4 py-3 text-left whitespace-nowrap">Cedant Code</th>
-                      <th className="px-4 py-3 text-left whitespace-nowrap">Cedant Name</th>
-                      <th className="px-4 py-3 text-left whitespace-nowrap">Date of Loss</th>
-                      <th className="px-4 py-3 text-left whitespace-nowrap">Currency</th>
-                      <th className="px-4 py-3 text-right whitespace-nowrap">Outstanding</th>
-                    </>
-                  ) : (
-                    <>
-                      <th className="px-4 py-3 text-left whitespace-nowrap">Cedant Code</th>
-                      <th className="px-4 py-3 text-left whitespace-nowrap">Cedant Name</th>
-                      <th className="px-4 py-3 text-left whitespace-nowrap">DOL</th>
-                      <th className="px-4 py-3 text-left whitespace-nowrap">COB</th>
-                      <th className="px-4 py-3 text-left whitespace-nowrap">Insured / Title</th>
-                      <th className="px-4 py-3 text-right whitespace-nowrap">Gross</th>
-                      <th className="px-4 py-3 text-right whitespace-nowrap">TSI</th>
-                      <th className="px-4 py-3 text-left whitespace-nowrap">Periode</th>
-                    </>
-                  )}
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[var(--color-line)]/60">
-                {loading && (
-                  <tr>
-                    <td
-                      colSpan={activeTab === "infopack" ? 8 : 6}
-                      className="text-center py-12 text-[var(--color-ink-muted)] animate-pulse"
-                    >
-                      Memuat data Master...
-                    </td>
-                  </tr>
-                )}
-                {!loading && rows.length === 0 && (
-                  <tr>
-                    <td
-                      colSpan={activeTab === "infopack" ? 8 : 6}
-                      className="text-center py-12 text-[var(--color-ink-muted)]"
-                    >
-                      Belum ada data yang sesuai. Silakan unggah file Excel melalui halaman Upload Data.
-                    </td>
-                  </tr>
-                )}
-                {!loading &&
-                  rows.map((r) => {
-                    const d = mapCoreRow(r);
-                    if (activeTab === "infopack") {
-                      const fmtNum = (rawStr) => {
-                        const cleaned = String(rawStr || "").replace(/[^0-9.\-]/g, "");
-                        if (!cleaned) return "—";
-                        const num = Number(cleaned);
-                        if (Number.isNaN(num)) return rawStr;
-                        return num.toLocaleString("id-ID", {
-                          minimumFractionDigits: 2,
-                          maximumFractionDigits: 2,
-                        });
-                      };
-                      return (
-                        <tr
-                          key={r.id}
-                          className="hover:bg-[var(--color-surface-sunken)]/60 transition-colors"
-                        >
-                          <td className="px-4 py-2.5 font-mono font-semibold text-[var(--color-ink)] whitespace-nowrap">
-                            {d.cedantCode}
-                          </td>
-                          <td className="px-4 py-2.5 text-[var(--color-ink-body)] max-w-[220px]">
-                            <span className="truncate block" title={d.cedantName}>
-                              {d.cedantName || "—"}
-                            </span>
-                          </td>
-                          <td className="px-4 py-2.5 font-mono text-[var(--color-ink-body)] whitespace-nowrap">
-                            {d.dol || "—"}
-                          </td>
-                          <td className="px-4 py-2.5 text-[var(--color-brand)] font-medium whitespace-nowrap">
-                            {d.cob || d.classCode || "—"}
-                          </td>
-                          <td className="px-4 py-2.5 text-[var(--color-ink)] font-medium max-w-[240px]">
-                            <span className="truncate block" title={d.title}>
-                              {d.title || "—"}
-                            </span>
-                          </td>
-                          <td className="px-4 py-2.5 text-right font-mono font-semibold text-[var(--color-ink)] whitespace-nowrap">
-                            {fmtNum(d.gross)}
-                          </td>
-                          <td className="px-4 py-2.5 text-right font-mono text-[var(--color-ink-body)] whitespace-nowrap">
-                            {fmtNum(d.tsi)}
-                          </td>
-                          <td className="px-4 py-2.5 font-mono text-[var(--color-ink-muted)] whitespace-nowrap">
-                            {d.period || "—"}
-                          </td>
-                        </tr>
-                      );
-                    }
-
-                    const outRaw = d.outstanding.replace(/[^0-9.\-]/g, "");
-                    const outNum = outRaw ? Number(outRaw) : null;
-                    const isNeg = outNum !== null && outNum < 0;
-
-                    return (
-                      <tr
-                        key={r.id}
-                        className="hover:bg-[var(--color-surface-sunken)]/60 transition-colors"
-                      >
-                        <td className="px-4 py-2.5 font-mono text-[var(--color-ink)] whitespace-nowrap">
-                          {d.lossRef}
-                        </td>
-                        <td className="px-4 py-2.5 font-mono font-semibold text-[var(--color-ink)] whitespace-nowrap">
-                          {d.cedantCode}
-                        </td>
-                        <td className="px-4 py-2.5 text-[var(--color-ink-body)] max-w-[280px]">
-                          <span className="truncate block" title={d.cedantName}>
-                            {d.cedantName || "—"}
-                          </span>
-                        </td>
-                        <td className="px-4 py-2.5 font-mono text-[var(--color-ink-body)] whitespace-nowrap">
-                          {d.dol}
-                        </td>
-                        <td className="px-4 py-2.5 font-mono text-[var(--color-ink-body)] whitespace-nowrap">
-                          {d.currency}
-                        </td>
-                        <td
-                          className={`px-4 py-2.5 text-right font-mono font-semibold whitespace-nowrap ${
-                            isNeg ? "text-[var(--color-danger)]" : "text-[var(--color-ink)]"
-                          }`}
-                        >
-                          {outNum !== null
-                            ? isNeg
-                              ? `(${Math.abs(outNum).toLocaleString("id-ID", {
-                                  minimumFractionDigits: 2,
-                                  maximumFractionDigits: 2,
-                                })})`
-                              : outNum.toLocaleString("id-ID", {
-                                  minimumFractionDigits: 2,
-                                  maximumFractionDigits: 2,
-                                })
-                            : ""}
-                        </td>
-                      </tr>
-                    );
-                  })}
+              <thead><tr className="bg-[var(--color-surface-sunken)] text-[var(--color-ink-muted)]">
+                {(activeTab==='os'?['Cedant Code','Cedant Name','Loss Ref','Class Code','DOL','Currency','Outstanding','Period']:['Cedant Code','Cedant Name','Loss Ref','Class Code','Insured','DOL','Gross','Surplus O/S','QS O/S','Period']).map(h=><th key={h} className="px-4 py-3 text-left whitespace-nowrap font-medium">{h}</th>)}
+              </tr></thead>
+              <tbody className="divide-y divide-[var(--color-line)]">
+                {loading?<tr><td colSpan={activeTab==='os'?8:10} className="p-8 text-center">Memuat data…</td></tr>:!rows.length?<tr><td colSpan={activeTab==='os'?8:10} className="p-8 text-center">Belum ada data yang sesuai.</td></tr>:rows.map(r=>{
+                  const d=r.row_data||{};
+                  const period=[r.bulan,r.tahun].filter(Boolean).join('/');
+                  const numeric=v=>v===null||v===undefined||v===''?'—':Number.isFinite(Number(v))?Number(v).toLocaleString('id-ID',{minimumFractionDigits:2,maximumFractionDigits:2}):String(v);
+                  const editable=(field)=>editing&&String(r.id).includes(':')?<button type="button" className="rounded border border-dashed border-[var(--color-brand-line)] bg-[var(--color-brand-soft)] px-2 py-1 text-[var(--color-brand)] whitespace-nowrap" aria-label={`Edit ${field} ${r.id}`} onClick={()=>setCorrection({row:{...r,field,value:d[field]||''}})}>{d[field]||'—'} ✎</button>:(d[field]||'—');
+                  const cells=[r.cedant||d.cedant_code,r.cedant_name||d.cedant_name,d.loss_ref||d.doc_no||(activeTab==='os'?r.primary_key_value:''),editable('class_code')];
+                  if(activeTab==='infopack')cells.push(d.title||d.insured||'—');
+                  cells.push(editable('dol'));
+                  if(activeTab==='os')cells.push(d.currency||'—',numeric(d.outstanding));
+                  else cells.push(numeric(d.gross),numeric(d.surplus_outstanding),numeric(d.qs_outstanding));
+                  cells.push(period||'—');
+                  return <tr key={r.id} className="hover:bg-[var(--color-surface-sunken)]">{cells.map((v,i)=><td key={i} className={`px-4 py-3 ${activeTab==='os'?i===6?'text-right font-mono':'':i>=6&&i<=8?'text-right font-mono':''}`}>{v||'—'}</td>)}</tr>;
+                })}
               </tbody>
             </table>
           ) : (

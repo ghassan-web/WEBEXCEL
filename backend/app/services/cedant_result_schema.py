@@ -1,4 +1,5 @@
 import re
+from .header_archive import header_owner
 
 from fastapi import HTTPException
 from sqlalchemy import text
@@ -19,6 +20,7 @@ RESULT_METADATA_COLUMNS = {
     "sheet_name",
     "created_at",
 }
+RESERVED_RESULT_COLUMNS = RESULT_METADATA_COLUMNS | {"treaty_type"}
 RESULT_METADATA_TYPES = {
     "id": "int8",
     "cedant_code": "varchar",
@@ -96,7 +98,7 @@ def normalize_result_column_name(
     cleaned = " ".join(str(header or "").split())
     if not cleaned:
         return ""
-    metadata_cf = {name.casefold() for name in RESULT_METADATA_COLUMNS}
+    metadata_cf = {name.casefold() for name in RESERVED_RESULT_COLUMNS}
     used_cf = {name.casefold() for name in (used_names or set())}
 
     if existing_by_casefold and cleaned.casefold() in existing_by_casefold:
@@ -132,6 +134,7 @@ def load_header_library_columns(
     dataset_type: str = "OS CEDANT",
 ) -> list[dict]:
     """Memuat seluruh header dari header_library untuk cedant dan dataset terkait."""
+    owner_id = header_owner(db, table_id)
     normalized_dataset_type = (
         "INFOPACK"
         if str(dataset_type).strip().upper() in {"INFOPACK", "INFO_PACK", "INFO-PACK"}
@@ -155,7 +158,7 @@ def load_header_library_columns(
         {
             "cedant_code": cedant_code,
             "dataset_type": normalized_dataset_type,
-            "table_id": table_id,
+            "table_id": owner_id,
         },
     ).all()
     entries: list[dict] = []
@@ -172,6 +175,8 @@ def load_header_library_columns(
                 row[2],
                 row[3],
             )
+        if int(row_table_id) == owner_id:
+            row_table_id = table_id  # Current source columns belong to this logical upload.
         if orig_header is None or not str(orig_header).strip():
             continue
         entries.append(
@@ -206,7 +211,7 @@ def resolve_library_result_columns(
     existing_by_cf = {
         col.casefold(): col
         for col in (existing_columns or {})
-        if col.casefold() not in {name.casefold() for name in RESULT_METADATA_COLUMNS}
+        if col.casefold() not in {name.casefold() for name in RESERVED_RESULT_COLUMNS}
     }
 
     all_library_columns: dict[str, str] = {}
@@ -357,6 +362,41 @@ def resolve_result_columns(
             }.get(canonical_field, canonical_field)
         first_mapping_headers.setdefault(canonical_field, row["header_name"])
 
+    if normalized_dataset_type == "INFOPACK":
+        # A configured version is not proof that a column was ever created.
+        # Anchor each field to its first successful upload and physical column.
+        # Never join fields by similar header text (Gross and Currency differ).
+        existing_by_cf = {
+            name.casefold(): name for name in existing_columns
+            if name.casefold() not in {col.casefold() for col in RESERVED_RESULT_COLUMNS}
+        }
+        successful_history = db.execute(text(
+            "SELECT f.field_name, m.header_name "
+            f"FROM {webos_table('upload_table')} ut "
+            f"JOIN {webos_table('upload_batch')} ub ON ub.batch_id = ut.batch_id "
+            f"JOIN {mapping_table} m ON m.cedant_code = ub.cedant_code "
+            "AND m.mapping_version = ut.mapping_version "
+            f"JOIN {webos_table('master_field')} f ON f.field_id = m.field_id "
+            "WHERE ub.cedant_code = :cedant_code "
+            "AND UPPER(BTRIM(ub.dataset_type)) = :dataset_type "
+            "AND UPPER(BTRIM(f.dataset_type)) = :dataset_type "
+            "AND f.default_source = 'column' AND m.source_type = 'column' "
+            "AND ut.confirmed_at IS NOT NULL AND m.header_name IS NOT NULL "
+            "ORDER BY ut.confirmed_at, ut.table_id, m.mapping_id"
+        ), {"cedant_code": cedant_code, "dataset_type": normalized_dataset_type}).mappings()
+        established = {}
+        for row in successful_history:
+            physical = existing_by_cf.get(str(row["header_name"]).casefold())
+            if physical:
+                established.setdefault(row["field_name"], physical)
+        # Compatibility for existing tables whose old upload metadata is absent.
+        # Only reuse a header belonging to this field, never another field.
+        for field_name, header in first_mapping_headers.items():
+            physical = existing_by_cf.get(str(header).casefold())
+            if physical:
+                established.setdefault(field_name, physical)
+        first_mapping_headers = established
+
     fields = {
         field["field_name"]: field
         for field in catalog
@@ -390,7 +430,7 @@ def resolve_result_columns(
             first_mapping_headers,
         )
         if len(result_header) > 63 or result_header.casefold() in {
-            name.casefold() for name in RESULT_METADATA_COLUMNS
+            name.casefold() for name in RESERVED_RESULT_COLUMNS
         }:
             raise HTTPException(
                 status_code=422,
@@ -561,7 +601,7 @@ def ensure_result_table(
                 detail=f"Field mapping '{raw_field}' tidak memiliki definisi kolom di master_field.",
             )
         if len(result_header) > 63 or result_header.casefold() in {
-            name.casefold() for name in RESULT_METADATA_COLUMNS
+            name.casefold() for name in RESERVED_RESULT_COLUMNS
         }:
             raise HTTPException(
                 status_code=422,
@@ -586,7 +626,7 @@ def ensure_result_table(
         if pg_col.casefold() in mapped_cf:
             continue
         if len(pg_col.encode("utf-8")) > 63 or pg_col.casefold() in {
-            name.casefold() for name in RESULT_METADATA_COLUMNS
+            name.casefold() for name in RESERVED_RESULT_COLUMNS
         }:
             continue
         library_source_columns[pg_col] = {

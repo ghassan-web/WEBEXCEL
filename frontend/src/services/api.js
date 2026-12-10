@@ -1,3 +1,5 @@
+import { mappingConfirmationPayload } from "../utils/sheetClassCode";
+
 /**
  * API service – wraps all calls to the FastAPI backend.
  *
@@ -226,7 +228,19 @@ export async function confirmMasterUploadMapping(tableId, mapping) {
   const res = await fetch(`${BASE_URL}/api/master/tables/${tableId}/confirm`, {
     method: "POST",
     headers: sessionHeaders({ "Content-Type": "application/json" }),
-    body: JSON.stringify({ mapping }),
+    body: JSON.stringify(mappingConfirmationPayload(mapping)),
+  });
+  return handleResponse(res);
+}
+
+export async function getInfopackHeaderPreview(tableId) {
+  const res = await fetch(`${BASE_URL}/api/master/tables/${tableId}/header-preview`, { headers: sessionHeaders() });
+  return handleResponse(res);
+}
+
+export async function reparseInfopackHeader(tableId, formData) {
+  const res = await fetch(`${BASE_URL}/api/master/tables/${tableId}/header-preview`, {
+    method: "POST", headers: sessionHeaders(), body: formData,
   });
   return handleResponse(res);
 }
@@ -257,7 +271,7 @@ export async function getMasterData(
   tipeData,
   { cedant, search, filters = {}, skip = 0, limit = 50 } = {},
 ) {
-  const params = new URLSearchParams({ skip, limit });
+  const params = new URLSearchParams({ skip, limit, source_results: "true" });
   if (tipeData) params.append("tipe_data", tipeData);
   if (cedant)   params.append("cedant", cedant);
   if (search)   params.append("search", search);
@@ -321,7 +335,7 @@ export async function deleteActivityLogFile(jobId) {
  * Downloads as .xlsx
  */
 export function exportMasterCsv(tipeData, cedant) {
-  const params = new URLSearchParams({ session_id: getSessionId() });
+  const params = new URLSearchParams({ session_id: getSessionId(), source_results: "true" });
   if (tipeData) params.append("tipe_data", tipeData);
   if (cedant)   params.append("cedant", cedant);
   window.location.href = `${BASE_URL}/api/master/export?${params}`;
@@ -406,4 +420,18 @@ export async function listCustomMatchingHistory(pov = "", limit = 50) {
     headers: sessionHeaders(),
   });
   return handleResponse(res);
+}
+
+export async function getOsCedantMatchingFields(tableName) {
+  const params = new URLSearchParams({ result_table: tableName });
+  const res = await fetch(`${BASE_URL}/api/oscln/matching/fields?${params}`, { headers: sessionHeaders() });
+  return handleResponse(res);
+}
+
+
+export async function getCorrectionClasses() {
+  return handleResponse(await fetch(`${BASE_URL}/api/master/correction-classes`, {headers:sessionHeaders()}));
+}
+export async function masterCorrection(payload, apply=false) {
+  return handleResponse(await fetch(`${BASE_URL}/api/master/data/correction-${apply?'apply':'preview'}`, {method:'POST',headers:sessionHeaders({'Content-Type':'application/json'}),body:JSON.stringify(payload)}));
 }

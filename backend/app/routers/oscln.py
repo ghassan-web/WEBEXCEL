@@ -14,6 +14,7 @@ import re
 from typing import Any, Optional
 
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, UploadFile
+from ..services.sql_identifiers import text_identifier_preparer
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -543,7 +544,7 @@ def _list_hasil_rekonsiliasi_tables(db: Session) -> list[dict]:
         {"result_schema": RESULT_SCHEMA},
     ).scalars().all()
 
-    preparer = db.get_bind().dialect.identifier_preparer
+    preparer = text_identifier_preparer(db)
     tables = []
     for tname in table_names:
         cols = _list_table_columns(db, RESULT_SCHEMA, tname)
@@ -614,7 +615,7 @@ def get_matching_sources(
             if not fsi_columns:
                 fsi_error = f"Tabel {FSI_DB_SCHEMA}.{FSI_OSCLN_TABLE} tidak ditemukan di fsi_db."
             else:
-                preparer = fsi_db.get_bind().dialect.identifier_preparer
+                preparer = text_identifier_preparer(fsi_db)
                 quoted_fsi = (
                     f"{preparer.quote_schema(FSI_DB_SCHEMA)}."
                     f"{preparer.quote(FSI_OSCLN_TABLE)}"
@@ -765,7 +766,7 @@ def _execute_custom_matching(
     cedant_filter = str(payload.get("cedant_filter") or "").strip() or None
 
     # ── 1. Baca data Internal dari fsi_db (clickhouse.oscln) ──
-    fsi_preparer = fsi_db.get_bind().dialect.identifier_preparer
+    fsi_preparer = text_identifier_preparer(fsi_db)
     quoted_fsi = (
         f"{fsi_preparer.quote_schema(FSI_DB_SCHEMA)}."
         f"{fsi_preparer.quote(FSI_OSCLN_TABLE)}"
@@ -796,7 +797,7 @@ def _execute_custom_matching(
         ) from exc
 
     # ── 2. Baca data Cedant / Infopack dari RESULT_SCHEMA.<result_table> ──
-    ext_preparer = db.get_bind().dialect.identifier_preparer
+    ext_preparer = text_identifier_preparer(db)
     quoted_ext = (
         f"{ext_preparer.quote_schema(RESULT_SCHEMA)}."
         f"{ext_preparer.quote(result_table)}"

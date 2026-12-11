@@ -2,9 +2,11 @@
 import os
 import re
 from fastapi import HTTPException
+from .sql_identifiers import text_identifier_preparer
 from sqlalchemy import text
 from .os_cedant_matching import FIELDS, INTERNAL_COLUMNS, normalized, period
-from .infopack_matching import reconcile_infopack
+from .infopack_matching import reconcile_infopack, validate_match_fields
+from .outstanding_basis import add_trial_filter, reconcile_bases, require_basis_columns, selected_basis
 
 
 def configuration():
@@ -13,13 +15,63 @@ def configuration():
         'table':os.getenv('FSI_TREATY_TABLE','treaty').strip() or 'treaty',
         'code':os.getenv('FSI_TREATY_CODE_COLUMN','trt_code').strip() or 'trt_code',
         'share':os.getenv('FSI_TREATY_SHARE_COLUMN','trt_snd_shr').strip() or 'trt_snd_shr',
-        'kind':os.getenv('FSI_TREATY_KIND_COLUMN','').strip(),
-        'outstanding':os.getenv('FSI_INFOPACK_OUTSTANDING_COLUMN','ourloss').strip() or 'ourloss',
     }
     for name,value in settings.items():
         if value and not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_$]*',value):
             raise HTTPException(status_code=422,detail=f'Konfigurasi InfoPack {name} bukan identifier yang valid.')
     return settings
+
+
+INSURED_COLUMN_ALIASES = (
+    'insured', 'insured_name', 'name_of_insured', 'name_ttg', 'nama_ttg',
+    'tertanggung', 'nama_tertanggung', 'assured', 'assured_name',
+)
+
+
+def resolve_insured_column(columns, mapped_headers=(), *, aliases=INSURED_COLUMN_ALIASES):
+    """Prefer mapped headers and return the exact physical identifier."""
+    columns = tuple(columns)
+    by_name = {column.strip().casefold(): column for column in columns}
+
+    def header_key(value):
+        return re.sub(r'[^a-z0-9]+', '', str(value).casefold())
+
+    by_key = {}
+    for column in columns:
+        by_key.setdefault(header_key(column), []).append(column)
+    for header in (*mapped_headers, *aliases):
+        if not header:
+            continue
+        exact = by_name.get(str(header).strip().casefold())
+        if exact:
+            return exact
+        matches = by_key.get(header_key(header), ())
+        if len(matches) == 1:
+            return matches[0]
+    return None
+
+
+def resolve_infopack_insured_column(columns, mapped_headers):
+    return resolve_insured_column(
+        columns, mapped_headers,
+        aliases=(*INSURED_COLUMN_ALIASES, 'Policy No. / Insured'),
+    )
+
+
+def mapped_infopack_insured_headers(db, cedant_code, webos_table):
+    return db.execute(
+        text(
+            "SELECT m.header_name "
+            f"FROM {webos_table('mapping_infopack')} m "
+            f"JOIN {webos_table('master_field')} f ON f.field_id = m.field_id "
+            "WHERE m.cedant_code = :cedant_code "
+            "AND UPPER(BTRIM(f.dataset_type)) = 'INFOPACK' "
+            "AND LOWER(BTRIM(f.field_name)) IN ('insured', 'title') "
+            "AND m.source_type = 'column' AND m.header_name IS NOT NULL "
+            "ORDER BY m.is_active DESC NULLS LAST, m.mapping_version DESC, m.mapping_id DESC"
+        ),
+        {"cedant_code": cedant_code},
+    ).scalars().all()
 
 
 def infopack_plan(db, table_name, *, result_schema, webos_table, list_columns):
@@ -30,7 +82,7 @@ def infopack_plan(db, table_name, *, result_schema, webos_table, list_columns):
         raise HTTPException(status_code=422,detail='Pilih tabel hasil InfoPack untuk POV ini.')
     if not db.execute(text('SELECT table_name FROM information_schema.tables WHERE table_schema=:schema AND table_name=:table AND table_type=\'BASE TABLE\''),{'schema':result_schema,'table':table_name}).scalar():
         raise HTTPException(status_code=404,detail='Tabel InfoPack tidak ditemukan.')
-    prep=db.get_bind().dialect.identifier_preparer
+    prep=text_identifier_preparer(db)
     quoted=f'{prep.quote_schema(result_schema)}.{prep.quote(table_name)}'
     codes=db.execute(text(f'SELECT DISTINCT cedant_code FROM {quoted} WHERE cedant_code IS NOT NULL LIMIT 2')).scalars().all()
     if len(codes)!=1: raise HTTPException(status_code=422,detail='Tabel InfoPack harus berisi tepat satu cedant.')
@@ -41,15 +93,22 @@ def infopack_plan(db, table_name, *, result_schema, webos_table, list_columns):
     cols={r['name'] for r in list_columns(db,result_schema,table_name)}
     external=_master_result_field_map(db,cedant_code=code,is_infopack=True)
     external={f:c for f,c in external.items() if c in cols}
+    if not external.get('insured'):
+        mapped_headers = mapped_infopack_insured_headers(db, code, webos_table)
+        insured_column = resolve_infopack_insured_column(cols, mapped_headers)
+        if insured_column:
+            external['insured'] = insured_column
     external.update(year='reporting_year' if 'reporting_year' in cols else None,month='reporting_month' if 'reporting_month' in cols else None)
     if not {'id','cedant_code'}<=cols: raise HTTPException(status_code=422,detail='ID sumber InfoPack tidak tersedia.')
     return {'table_name':table_name,'quoted':quoted,'company':dict(company),'external':external,'columns':cols}
 
 
-def internal_plan(columns, settings):
+def internal_plan(columns):
     lookup={c['name'].casefold():c['name'] for c in columns}
     result={f:next((lookup[a] for a in names if a in lookup),None) for f,names in INTERNAL_COLUMNS.items()}
-    result['outstanding']=lookup.get(settings['outstanding'].casefold())
+    result.pop('outstanding', None)
+    if not result['insured']:
+        result['insured'] = resolve_insured_column(lookup.values())
     result['refcode']=lookup.get('refcode') or lookup.get('ref_code')
     return result
 
@@ -59,37 +118,38 @@ def treaty_plan(fsi_db, list_columns, settings):
     code=lookup.get(settings['code'].casefold());share=lookup.get(settings['share'].casefold())
     if not code or not share:
         raise HTTPException(status_code=422,detail=f"Tabel {settings['schema']}.{settings['table']} atau kolom {settings['code']}/{settings['share']} belum tersedia. Periksa konfigurasi treaty.")
-    if settings['kind']:
-        kind=[lookup[settings['kind'].casefold()]] if settings['kind'].casefold() in lookup else []
-        if not kind: raise HTTPException(status_code=422,detail='FSI_TREATY_KIND_COLUMN tidak ditemukan pada tabel treaty.')
-    else:
-        kind=[lookup[c] for c in ('trt_name','trt_sname','trt_lname','trt_desc','trt_description','trt_long_name','trt_short_name','trt_sdesc','trt_type','trt_subtype') if c in lookup]
-    prep=fsi_db.get_bind().dialect.identifier_preparer
+    kind=[lookup[c] for c in ('trt_name','trt_sname','trt_lname','trt_desc','trt_description','trt_long_name','trt_short_name','trt_sdesc','trt_type','trt_subtype') if c in lookup]
+    prep=text_identifier_preparer(fsi_db)
     return {'code':code,'share':share,'kind':kind,'quoted':f"{prep.quote_schema(settings['schema'])}.{prep.quote(settings['table'])}"}
 
 
 def fields_response(db,fsi_db,table_name,*,result_schema,webos_table,list_columns,fsi_schema,fsi_table):
     settings=configuration();plan=infopack_plan(db,table_name,result_schema=result_schema,webos_table=webos_table,list_columns=list_columns)
-    internal=internal_plan(list_columns(fsi_db,fsi_schema,fsi_table),settings)
+    internal=internal_plan(list_columns(fsi_db,fsi_schema,fsi_table))
     treaty=treaty_plan(fsi_db,list_columns,settings)
-    fields=[{'value':f,'label':label,'required':f=='loss_ref','available':bool(f=='cedant_name' or (plan['external'].get(f) and internal.get(f))),
+    fields=[{'value':f,'label':label,'required':False,'available':bool(f=='cedant_name' or (plan['external'].get(f) and internal.get(f))),
              'internal_column':internal.get(f),'cedant_column':plan['external'].get(f)} for f,label in FIELDS.items()]
-    ready=bool(plan['external'].get('loss_ref') and internal.get('loss_ref') and internal.get('refcode') and internal.get('outstanding') and (plan['external'].get('surplus_outstanding') or plan['external'].get('qs_outstanding')))
+    ready=bool(internal.get('refcode') and (internal.get('net') or internal.get('ourloss')) and (plan['external'].get('surplus_outstanding') or plan['external'].get('qs_outstanding')))
     return {'fields':fields,'cedant_name':plan['company']['cedant_name'],'outstanding_available':ready,
-            'internal_amount_column':settings['outstanding'],'treaty_source':f"{settings['schema']}.{settings['table']}",
+            'available_internal_bases':[key for key in ('net', 'ourloss') if internal.get(key)],'treaty_source':f"{settings['schema']}.{settings['table']}",
             'treaty_kind_columns':treaty['kind'],'treaty_share_unit':'percent_points'}
 
 
 def run_infopack_preview(db,fsi_db,payload,*,result_schema,webos_table,list_columns,fsi_schema,fsi_table,limit):
     fields=payload.get('match_fields')
-    if not isinstance(fields,list) or 'loss_ref' not in fields or len(fields)!=len(set(fields)) or any(f not in FIELDS for f in fields):
-        raise HTTPException(status_code=422,detail='Loss Ref wajib untuk matching InfoPack. Field tambahan harus valid dan tidak berulang.')
+    try:
+        validate_match_fields(fields)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     settings=configuration()
     plan=infopack_plan(db,payload['result_table'],result_schema=result_schema,webos_table=webos_table,list_columns=list_columns)
     fsi_cols=list_columns(fsi_db,fsi_schema,fsi_table)
-    internal=internal_plan(fsi_cols,settings);treaty=treaty_plan(fsi_db,list_columns,settings)
-    for field in ('loss_ref','refcode','outstanding','year','month'):
-        if not internal.get(field): raise HTTPException(status_code=422,detail=f'Kolom OSCLN untuk {field} belum tersedia; pembanding nominal: {settings["outstanding"]}.')
+    internal=internal_plan(fsi_cols);treaty=treaty_plan(fsi_db,list_columns,settings)
+    basis = selected_basis(payload, 'both')
+    require_basis_columns(basis, internal)
+    for field in ('refcode', 'year', 'month'):
+        if not internal.get(field):
+            raise HTTPException(status_code=422, detail=f'Kolom OSCLN untuk {field} belum tersedia.')
     for field in fields:
         if field!='cedant_name' and (not plan['external'].get(field) or not internal.get(field)):
             raise HTTPException(status_code=422,detail=f'Mapping {FIELDS[field]} belum tersedia di kedua sisi.')
@@ -117,8 +177,11 @@ def run_infopack_preview(db,fsi_db,payload,*,result_schema,webos_table,list_colu
         external.append(item)
     periods=sorted({period(r) for r in external if period(r)})
     if len(periods)>240: raise HTTPException(status_code=422,detail='Pilih periode untuk membatasi pembacaan internal.')
-    if not periods: return reconcile_infopack([],external,[],fields,payload['pov'],limit=limit)
-    prep=fsi_db.get_bind().dialect.identifier_preparer;q=prep.quote
+    if not periods:
+        def empty(rows):
+            return reconcile_infopack(rows, external, [], fields, payload['pov'], limit=limit)
+        return reconcile_bases([], basis, empty)
+    prep=text_identifier_preparer(fsi_db);q=prep.quote
     source=f'{prep.quote_schema(fsi_schema)}.{q(fsi_table)}'
     conditions=[];bind={}
     lookup={r['name'].casefold():r['name'] for r in fsi_cols}
@@ -144,6 +207,7 @@ def run_infopack_preview(db,fsi_db,payload,*,result_schema,webos_table,list_colu
     if payload.get('cedant_filter'):
         value=str(payload['cedant_filter']).strip().casefold();bind['extra_filter']='%'+value+'%'
         clauses.append('('+' OR '.join(f'LOWER(CAST({q(c)} AS TEXT)) LIKE :extra_filter' for c in scopecols)+')')
+    add_trial_filter(clauses, bind, periods, internal, q)
     internal_raw=fsi_db.execute(text(f'SELECT * FROM {source} WHERE '+' AND '.join(clauses)),bind).mappings().all()
     names={normalized(r['cedant_code']):r['cedant_name'] for r in master};internal_rows=[]
     for n,row in enumerate(internal_raw):
@@ -162,9 +226,12 @@ def run_infopack_preview(db,fsi_db,payload,*,result_schema,webos_table,list_colu
         for value in (row['class_code'],row['class_name']):
             if normalized(value): alias_candidates.setdefault(normalized(value),set()).add(normalized(row['class_code']))
     aliases={k:next(iter(v)) for k,v in alias_candidates.items() if len(v)==1}
-    try: result=reconcile_infopack(internal_rows,external,treaties,fields,payload['pov'],class_aliases=aliases,limit=limit)
+    def compare(rows):
+        return reconcile_infopack(rows, external, treaties, fields, payload['pov'], class_aliases=aliases, limit=limit)
+    try:
+        result = reconcile_bases(internal_rows, basis, compare)
     except ValueError as exc: raise HTTPException(status_code=422,detail=str(exc)) from exc
-    result['summary'].update(result_table=plan['table_name'],master_outstanding_col=settings['outstanding'],
+    result['summary'].update(result_table=plan['table_name'],master_outstanding_col=basis,
         cedant_outstanding_col='Surplus/QS × treaty share RIU',treaty_source=f"{settings['schema']}.{settings['table']}",
         treaty_kind_columns=treaty['kind'],infopack_type=file_type,treaty_share_unit='percent_points')
     return result

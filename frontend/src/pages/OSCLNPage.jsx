@@ -1,3 +1,5 @@
+import SearchableCodeSelect from "../components/SearchableCodeSelect";
+import { useColumnMappings } from "../hooks/useColumnMappings";
 import OSCedantMatchTable from "../components/OSCedantMatchTable";
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import {
@@ -80,27 +82,46 @@ export default function OSCLNPage() {
   const [reportingMonth, setReportingMonth] = useState("");
   const [reportingYear, setReportingYear] = useState("");
   const [cedantFilter, setCedantFilter] = useState("");
+  const { cedants, loading: cedantsLoading, error: cedantsError } = useColumnMappings();
+  const cedantOptions = useMemo(() => {
+    const byCode = new Map();
+    for (const cedant of cedants) {
+      const code = String(cedant.cedant_code ?? "").trim();
+      const name = String(cedant.cedant_name ?? "").trim();
+      if (code) byCode.set(code.toUpperCase(), { code, name: name || code, alias: cedant.cedant_short_name });
+    }
+    return [...byCode.values()].sort((a, b) => a.name.localeCompare(b.name, "id"));
+  }, [cedants]);
   const [aggregateInternal, setAggregateInternal] = useState(true);
 
   const infopackMatching = pov === 'internal_vs_infopack' || pov === 'infopack_vs_internal';
   const fieldMatching = POV_LIST.some(item => item.value === pov);
   const [infopackType, setInfopackType] = useState('PROPORTIONAL');
-  const [internalBasis, setInternalBasis] = useState('ourloss');
+  const [internalBasis, setInternalBasis] = useState('both');
   const [treatyKindWarning,setTreatyKindWarning] = useState(false);
   const [matchFields, setMatchFields] = useState(["loss_ref"]);
-  useEffect(()=>{if(infopackMatching)setMatchFields(previous=>['loss_ref',...previous.filter(f=>f&&f!=='loss_ref')]);},[infopackMatching]);
   const [fieldOptions, setFieldOptions] = useState([]);
   const [fieldLoading, setFieldLoading] = useState(false);
   const [fieldError, setFieldError] = useState("");
   const [amountMappingAvailable, setAmountMappingAvailable] = useState(false);
+  const [availableInternalBases, setAvailableInternalBases] = useState(null);
+  const basisAvailable = !infopackMatching || availableInternalBases === null ||
+    (internalBasis === "both"
+      ? ["net", "ourloss"].every((basis) => availableInternalBases.includes(basis))
+      : availableInternalBases.includes(internalBasis));
   useEffect(() => {
     let active = true;
     setPreviewData(null); setActionError("");
-    setFieldOptions([]); setFieldError(""); setAmountMappingAvailable(false);
+    setFieldOptions([]); setFieldError(""); setAmountMappingAvailable(false); setAvailableInternalBases(null);
     if (!fieldMatching || !selectedTable) { setFieldLoading(false); return () => {active=false;}; }
     setFieldLoading(true);
     getOsCedantMatchingFields(selectedTable).then(res => {
-      if (active) {setFieldOptions(res.fields || []); setAmountMappingAvailable(Boolean(res.outstanding_available));setInternalBasis(res.internal_amount_column||"net");setTreatyKindWarning(infopackMatching && !(res.treaty_kind_columns||[]).length);}
+      if (active) {
+        setFieldOptions(res.fields || []);
+        setAmountMappingAvailable(Boolean(res.outstanding_available));
+        setAvailableInternalBases(res.available_internal_bases ?? null);
+        setTreatyKindWarning(infopackMatching && !(res.treaty_kind_columns || []).length);
+      }
     }).catch(err => {if (active) setFieldError(err.message);}).finally(() => {if (active) setFieldLoading(false);});
     return () => {active=false;};
   }, [selectedTable, fieldMatching, infopackMatching, sources]);
@@ -296,6 +317,7 @@ export default function OSCLNPage() {
     master_outstanding_col: masterOutstandingCol || null,
     cedant_outstanding_col: cedantOutstandingCol || null,
     aggregate_internal: aggregateInternal,
+    ...(fieldMatching ? { internal_basis: internalBasis } : {}),
     ...(infopackMatching?{infopack_type:infopackType}:{}),
     limit: 1000,
   });
@@ -587,12 +609,13 @@ export default function OSCLNPage() {
 
               <div className="md:col-span-3">
                 <label className="text-[11px] font-bold uppercase tracking-wide text-[var(--color-ink-muted)] mb-1 block">
-                  Periode Tabel Cedant (Opsional)
+                  Periode Tabel Pembanding (Opsional)
                 </label>
                 <select
                   value={reportingYear && reportingMonth ? `${reportingYear}-${reportingMonth}` : ""}
                   onChange={(e) => {
                     const val = e.target.value;
+                    setPreviewData(null);
                     if (!val) {
                       setReportingYear("");
                       setReportingMonth("");
@@ -614,16 +637,19 @@ export default function OSCLNPage() {
               </div>
 
               <div className="md:col-span-3">
-                <label className="text-[11px] font-bold uppercase tracking-wide text-[var(--color-ink-muted)] mb-1 block">
+                <label htmlFor="oscln-cedant-filter" className="text-[11px] font-bold uppercase tracking-wide text-[var(--color-ink-muted)] mb-1 block">
                   Filter Cedant OSCLN (Opsional)
                 </label>
-                <input
-                  type="text"
+                <SearchableCodeSelect
+                  id="oscln-cedant-filter"
+                  options={cedantOptions}
                   value={cedantFilter}
-                  onChange={(e) => setCedantFilter(e.target.value)}
-                  placeholder="cth: ACA, MAXIMUS..."
-                  className="w-full h-9 px-3 rounded-[var(--radius-control)] border border-[var(--color-line)] bg-white text-xs text-[var(--color-ink)] placeholder:text-[var(--color-ink-muted)] focus:outline-none focus:border-[var(--color-brand)]"
+                  onChange={setCedantFilter}
+                  disabled={cedantsLoading || Boolean(cedantsError)}
+                  placeholder={cedantsLoading ? "Memuat daftar cedant…" : "Cari nama atau kode cedant"}
+                  clearLabel="Tanpa filter tambahan"
                 />
+                {cedantsError && <p role="status" className="mt-1 text-xs text-[var(--color-danger)]">Daftar cedant belum bisa dimuat.</p>}
               </div>
 
               <div className="md:col-span-2 flex justify-end">
@@ -643,18 +669,34 @@ export default function OSCLNPage() {
                 {fieldError && <p role="alert" className="text-xs text-[var(--color-danger)]">{fieldError}</p>}
                 {matchFields.map((field,index) => (
                   <div key={index} className="flex items-center gap-2">
-                    <select aria-label={`Field pencocokan ${index+1}`} value={field} disabled={fieldLoading || (infopackMatching && field==='loss_ref')} onChange={e => {setMatchFields(previous => previous.map((f,i) => i === index ? e.target.value : f)); setPreviewData(null);}} className="w-full md:max-w-lg h-9 px-3 rounded-[var(--radius-control)] border border-[var(--color-line)] bg-white text-xs">
+                    <select aria-label={`Field pencocokan ${index+1}`} value={field} disabled={fieldLoading} onChange={e => {setMatchFields(previous => previous.map((f,i) => i === index ? e.target.value : f)); setPreviewData(null);}} className="w-full md:max-w-lg h-9 px-3 rounded-[var(--radius-control)] border border-[var(--color-line)] bg-white text-xs">
                       <option value="">Pilih field pencocokan…</option>
-                      {fieldOptions.map(option => <option key={option.value} value={option.value} disabled={!option.available || matchFields.some((f,i) => i !== index && f === option.value)}>{option.label}{!option.available ? " — mapping belum tersedia" : ""}</option>)}
+                      {fieldOptions.map(option => <option key={option.value} value={option.value} disabled={!option.available || matchFields.some((f,i) => i !== index && f === option.value)}>{option.label}{!option.available && option.value !== "insured" ? " — mapping belum tersedia" : ""}</option>)}
                     </select>
-                    {matchFields.length > 1 && !(infopackMatching && field==='loss_ref') && <button type="button" aria-label={`Hapus field ${index+1}`} onClick={() => {setMatchFields(previous => previous.filter((_,i) => i !== index)); setPreviewData(null);}} className="h-9 w-9 rounded border border-[var(--color-line)] flex items-center justify-center"><TrashIcon className="h-4 w-4" /></button>}
+                    {matchFields.length > 1 && <button type="button" aria-label={`Hapus field ${index+1}`} onClick={() => {setMatchFields(previous => previous.filter((_,i) => i !== index)); setPreviewData(null);}} className="h-9 w-9 rounded border border-[var(--color-line)] flex items-center justify-center"><TrashIcon className="h-4 w-4" /></button>}
                   </div>
                 ))}
                 <Button variant="secondary" size="xs" disabled={fieldLoading || matchFields.length >= fieldOptions.filter(o => o.available).length} onClick={() => {setMatchFields(previous => [...previous,""]); setPreviewData(null);}}><PlusIcon className="h-3.5 w-3.5" />Tambah Pencocokan</Button>
+                <label className="block w-full max-w-xs text-xs font-semibold">
+                  Basis Outstanding Internal
+                  <select
+                    value={internalBasis}
+                    disabled={comparing}
+                    onChange={(event) => { setInternalBasis(event.target.value); setPreviewData(null); }}
+                    className="mt-1 h-9 w-full rounded-[var(--radius-control)] border border-[var(--color-line)] bg-[var(--color-surface)] px-3 text-xs"
+                  >
+                    <option value="net">Net</option>
+                    <option value="ourloss">Our Loss</option>
+                    <option value="both">Keduanya</option>
+                  </select>
+                </label>
                 <p className="text-xs text-[var(--color-ink-muted)]">Semua field yang dipilih harus cocok (AND). Cedant dan periode selalu dibatasi otomatis.</p>
-                {infopackMatching && <div className="space-y-2"><label className="block text-xs">Tipe InfoPack<select aria-label="Tipe InfoPack untuk matching" value={infopackType} onChange={e=>setInfopackType(e.target.value)} className="ml-3 rounded border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-2"><option value="PROPORTIONAL">Proportional</option><option value="NON-PROPORTIONAL">Non-proportional</option></select></label><p className="text-xs text-[var(--color-ink-muted)]">Loss Ref wajib. OSCLN refcode menghubungkan klaim ke treaty. Surplus atau QS dikalikan share RIU sebelum dibandingkan. XOL belum dihitung dengan rumus ini.</p>{treatyKindWarning&&<p className="text-xs text-[var(--color-warning)]">Kolom jenis/nama treaty belum dikenali. Klaim tetap ditampilkan, tetapi nilai RIU belum dapat dihitung sebelum jenis treaty jelas.</p>}</div>}
-                <div className="border-t border-[var(--color-line)] pt-3 text-xs">{infopackMatching?`Nominal: Surplus/QS × share RIU dibandingkan dengan ${internalBasis} internal. Pastikan dasar nominal internal sudah sesuai.`:'Nominal: Outstanding cedant dibandingkan dengan NET internal.'} Selisih IDR menggunakan kurs internal sesuai currency dan periode.</div>
-                {!fieldLoading && !fieldError && !amountMappingAvailable && <p role="alert" className="text-xs text-[var(--color-danger)]">{infopackMatching?'Mapping Loss Ref, Surplus/QS, refcode, atau nominal internal belum tersedia.':'Mapping Outstanding cedant atau NET internal belum tersedia.'}</p>}
+                {infopackMatching && <div className="space-y-2"><label className="block text-xs">Tipe InfoPack<select aria-label="Tipe InfoPack untuk matching" value={infopackType} onChange={e=>setInfopackType(e.target.value)} className="ml-3 rounded border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-2"><option value="PROPORTIONAL">Proportional</option><option value="NON-PROPORTIONAL">Non-proportional</option></select></label><p className="text-xs text-[var(--color-ink-muted)]">OSCLN refcode menghubungkan klaim ke treaty. Surplus atau QS dikalikan share RIU sebelum dibandingkan. XOL belum dihitung dengan rumus ini.</p>{treatyKindWarning&&<p className="text-xs text-[var(--color-warning)]">Kolom jenis/nama treaty belum dikenali. Klaim tetap ditampilkan, tetapi nilai RIU belum dapat dihitung sebelum jenis treaty jelas.</p>}</div>}
+                <div className="border-t border-[var(--color-line)] pt-3 text-xs">{infopackMatching ? "Pembanding InfoPack: Surplus/QS × share RIU." : "Pembanding: Outstanding CEDANT."} Selisih IDR mengikuti arah POV dan kurs sesuai periode. Uji periode 2026 mengecualikan dokumen MC1 dari OSCLN.</div>
+                {!fieldLoading && !fieldError && amountMappingAvailable && !basisAvailable && (
+                  <p role="alert" className="text-xs text-[var(--color-danger)]">Basis yang dipilih belum tersedia di OSCLN. Pilih basis yang tersedia.</p>
+                )}
+                {!fieldLoading && !fieldError && !amountMappingAvailable && <p role="alert" className="text-xs text-[var(--color-danger)]">{infopackMatching?'Mapping Surplus/QS, refcode, atau nominal internal belum tersedia.':'Mapping Outstanding cedant atau nominal internal belum tersedia.'}</p>}
               </div>
             ) : (<>
             {/* Row 2: Dynamic Field Matching Pairs (Pilih Kolom Master = Pilih Kolom Cedant) */}
@@ -833,7 +875,7 @@ export default function OSCLNPage() {
               <Button
                 variant="primary"
                 onClick={handleCompare}
-                disabled={comparing || !sources?.fsi_connected || !selectedTable || (fieldMatching && (fieldLoading || Boolean(fieldError) || !amountMappingAvailable || matchFields.some(f => !fieldOptions.some(o => o.value === f && o.available))))}
+                disabled={comparing || !sources?.fsi_connected || !selectedTable || (fieldMatching && (fieldLoading || Boolean(fieldError) || !amountMappingAvailable || !basisAvailable || matchFields.some(f => !fieldOptions.some(o => o.value === f && o.available))))}
               >
                 {comparing ? "Membandingkan..." : "Bandingkan Data"}
               </Button>
@@ -860,7 +902,7 @@ export default function OSCLNPage() {
                   accent="valid"
                 />
                 <MetricTile
-                  label="Matched dgn Selisih"
+                  label={previewData.summary.internal_basis === "both" ? "Matched dgn Selisih (Net)" : "Matched dgn Selisih"}
                   value={(previewData.summary.matched_diff || 0).toLocaleString("id-ID")}
                   hint={`Exact: ${(previewData.summary.matched_exact || 0).toLocaleString("id-ID")}`}
                   accent="warning"
@@ -872,12 +914,12 @@ export default function OSCLNPage() {
                   accent="danger"
                 />
                 <MetricTile
-                  label={infopackMatching ? `Total ${internalBasis.toUpperCase()} Internal (IDR)` : fieldMatching ? "Total NET Internal (IDR)" : "Total Master OS"}
+                  label={fieldMatching ? `Total ${previewData.summary.primary_basis === "ourloss" ? "Our Loss" : "Net"} Internal (IDR)` : "Total Master OS"}
                   value={fmtCurrency(fieldMatching ? previewData.summary.total_master_outstanding_idr : previewData.summary.total_master_outstanding)}
                   hint={previewData.summary.master_outstanding_col || "—"}
                 />
                 <MetricTile
-                  label={fieldMatching ? "Total Selisih (IDR)" : "Total Selisih (Variance)"}
+                  label={fieldMatching ? `Total Selisih ${previewData.summary.primary_basis === "ourloss" ? "Our Loss" : "Net"} (IDR)` : "Total Selisih (Variance)"}
                   value={fmtCurrency(fieldMatching ? previewData.summary.total_variance_idr : previewData.summary.total_variance)}
                   hint={`${infopackMatching ? "InfoPack bagian RIU" : "Cedant OS"}${fieldMatching ? " (IDR)" : ""}: ${fmtCurrency(fieldMatching ? previewData.summary.total_cedant_outstanding_idr : previewData.summary.total_cedant_outstanding)}`}
                   accent={previewData.summary.total_variance === 0 ? "valid" : "danger"}
@@ -896,8 +938,8 @@ export default function OSCLNPage() {
                   <div className="flex flex-wrap items-center gap-2">
                     {[
                       { id: "ALL", label: `Semua (${previewData.rows.length})` },
-                      { id: "matched_exact", label: `ADA - Exact (${previewData.summary.matched_exact})` },
-                      { id: "matched_diff", label: `ADA - Selisih (${previewData.summary.matched_diff})` },
+                      { id: "matched_exact", label: `ADA - Exact${previewData.summary.internal_basis === "both" ? " Net" : ""} (${previewData.summary.matched_exact})` },
+                      { id: "matched_diff", label: `ADA - Selisih${previewData.summary.internal_basis === "both" ? " Net" : ""} (${previewData.summary.matched_diff})` },
                       { id: "not_matched", label: `TIDAK ADA (${previewData.summary.not_matched})` },
                     ].map((pill) => (
                       <button
@@ -934,8 +976,8 @@ export default function OSCLNPage() {
                 </div>
 
                 {fieldMatching ? <OSCedantMatchTable rows={pagedPreviewRows} columns={previewData.base_columns} summary={previewData.summary} previewRows={previewData.rows} /> : (<>
-                <div className="overflow-x-auto table-scroll">
-                  <table className="min-w-full text-xs border-collapse">
+                <div className="max-h-[65vh] overflow-auto table-scroll" tabIndex={0} role="region" aria-label="Tabel hasil perbandingan">
+                  <table className="min-w-full text-xs border-separate border-spacing-0 [&_thead_th]:sticky [&_thead_th]:top-0 [&_thead_th]:z-10 [&_thead_th]:bg-[var(--color-surface-sunken)] [&_thead_th]:border-b [&_thead_th]:border-[var(--color-line)]">
                     <thead>
                       <tr className="bg-[var(--color-surface-sunken)] border-b border-[var(--color-line)] text-[11px] uppercase font-bold text-[var(--color-ink-muted)]">
                         <th className="px-3 py-2.5 text-left whitespace-nowrap">No</th>

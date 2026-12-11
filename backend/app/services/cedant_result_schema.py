@@ -2,6 +2,7 @@ import re
 from .header_archive import header_owner
 
 from fastapi import HTTPException
+from .sql_identifiers import text_identifier_preparer
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -269,7 +270,7 @@ def sql_type_for_field(data_type: str) -> tuple[str, set[str]]:
 
 
 def _quoted_table(db: Session, table_name: str) -> str:
-    preparer = db.get_bind().dialect.identifier_preparer
+    preparer = text_identifier_preparer(db)
     return f"{preparer.quote_schema(RESULT_SCHEMA)}.{preparer.quote(table_name)}"
 
 
@@ -506,7 +507,7 @@ def _create_table(
     table_name: str,
     source_columns: dict[str, dict],
 ) -> None:
-    preparer = db.get_bind().dialect.identifier_preparer
+    preparer = text_identifier_preparer(db)
     quote = preparer.quote
     constraints = [
         f"CONSTRAINT {quote(f'fk_{table_name[:40]}_cedant')} "
@@ -718,7 +719,7 @@ def ensure_result_table(
             db.execute(
                 text(
                     f"ALTER TABLE {_quoted_table(db, table_name)} "
-                    f"ADD COLUMN {db.get_bind().dialect.identifier_preparer.quote(header)} "
+                    f"ADD COLUMN {text_identifier_preparer(db).quote(header)} "
                     f"{details['sql_type']}"
                 )
             )

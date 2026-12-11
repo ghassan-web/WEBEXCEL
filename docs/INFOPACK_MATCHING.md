@@ -9,13 +9,13 @@ No SAS server/credentials/execution API is configured by this change.
 
 Restart backend, select either InfoPack POV in OSCLN Reconciliation, choose a
 per-cedant InfoPack result table, reporting period and uploaded InfoPack type.
-Loss Ref is mandatory. Extra mapped fields are combined with AND. Cedant and
+Select at least one mapped field. Multiple fields are combined with AND. Cedant and
 reporting period always scope the join. OSCLN tty5 is also constrained if present.
 Every selected-POV source row remains visible. Blank/placeholder keys never match.
 Sources are read-only; Bandingkan Data produces an in-memory preview, no writes.
 Update Data Matching remains disabled, consistent with field-based OS Cedant preview.
 
-Flow: InfoPack.loss_ref = OSCLN.loss_ref, then OSCLN.refcode = treaty.trt_code.
+The selected fields match InfoPack to OSCLN. OSCLN.refcode then matches treaty.trt_code.
 Treaty code must identify exactly one returned record. Duplicates are flagged,
 never resolved with LIMIT 1 or an arbitrary latest date. Configure/enrich the
 contract key before valuing ambiguous codes. Only the relevant referenced codes
@@ -28,27 +28,24 @@ FSI_TREATY_SCHEMA=clickhouse
 FSI_TREATY_TABLE=treaty
 FSI_TREATY_CODE_COLUMN=trt_code
 FSI_TREATY_SHARE_COLUMN=trt_snd_shr
-FSI_TREATY_KIND_COLUMN=
-FSI_INFOPACK_OUTSTANDING_COLUMN=ourloss
 ```
 
 Existing `.env` was not read or replaced. `.env.example` contains only these new
 non-secret settings if no example previously existed. Do not replace a working
 `.env` with this example. Existing FSI connection credentials stay unchanged.
 
-With blank KIND_COLUMN, available recognized name/description/type columns are
-combined. QS/QTS/QUOTA SHARE/Q SHARE and SURPLUS/SPL descriptions identify the
-component. Generic PR/NP alone or unrecognized abbreviations do not identify it.
-Set KIND_COLUMN to the exact verified descriptive field if auto-discovery cannot
-identify a type. A description containing both QS and Surplus remains ambiguous.
+Available treaty name, description, and type columns identify the component.
+QS/QTS/QUOTA SHARE/Q SHARE and SURPLUS/SPL are recognized. Generic PR/NP alone
+or unrecognized abbreviations do not identify it. A description containing both
+QS and Surplus remains ambiguous.
 XOL is recognized but deliberately not valued by this proportional engine.
 
 `trt_snd_shr` is explicitly percentage points: 10 = 10%, 0.1 = 0.1%.
 Valid share is inclusive 0..100. No auto-detection of fraction-vs-percent units.
 Confirm this unit against source definitions before using the output operationally.
-The default internal amount is ourloss. Confirm that it represents RIU outstanding
-before retrosession. It can be changed explicitly; existing OS Cedant NET behavior
-is unchanged. No automatic choice between ourloss and net.
+The internal amount follows Basis Outstanding Internal in the web UI.
+Net reads OSCLN net, Our Loss reads OSCLN ourloss, and Keduanya compares both.
+Requests that omit the basis default to both.
 
 ## Valuation and identity
 

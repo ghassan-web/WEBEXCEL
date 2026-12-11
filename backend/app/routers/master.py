@@ -23,6 +23,7 @@ from typing import Iterator, Optional
 
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
+from ..services.sql_identifiers import text_identifier_preparer
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -476,7 +477,7 @@ def _load_confirmed_upload_mapping(
 ) -> tuple[Optional[int], dict]:
     """Mengambil mapping terakhir yang dikonfirmasi dari kolom SQL normal."""
     mapping_table = _mapping_table_for_dataset(dataset_type)
-    table_filter = "AND t.table_id = :table_id " if table_id is not None else ""
+    table_filter = "AND t.table_id = :table_id " if table_id is not None else "AND m.is_active = TRUE "
     params = {
         "cedant_code": cedant_code,
         "dataset_type": dataset_type.upper(),
@@ -973,7 +974,6 @@ def _load_column_mapping(
     mapping_table = _mapping_table_for_dataset(
         "INFOPACK" if is_infopack else "OS CEDANT"
     )
-    active_filter = "" if is_infopack else "AND m.is_active = TRUE "
     try:
         rows = db.execute(
             text(
@@ -982,7 +982,7 @@ def _load_column_mapping(
                 f"FROM {mapping_table} m "
                 f"JOIN {webos_table('master_field')} f ON f.field_id = m.field_id "
                 "WHERE m.cedant_code = :cc "
-                f"{active_filter}"
+                "AND m.is_active = TRUE "
                 "AND UPPER(BTRIM(f.dataset_type)) = :dataset_type "
                 "ORDER BY m.mapping_version DESC"
             ),
@@ -1113,9 +1113,11 @@ def _build_mapping_version_profiles(rows: list[dict]) -> list[dict]:
                 "sheetNames": [],
                 "sheetMet": "All sheets",
                 "mappingVersion": version,
+                "versionToken": 0,
                 "mapping": {},
             },
         )
+        profile["versionToken"] = max(profile["versionToken"], int(row.get("mapping_id") or 0))
         profile["mapping"].setdefault(field_name, header_name)
 
     return sorted(
@@ -1181,7 +1183,7 @@ def get_column_mappings(db: Session = Depends(get_db)):
                         "SELECT m.cedant_code, "
                         "COALESCE(NULLIF(BTRIM(c.cedant_name), ''), m.cedant_code) "
                         "AS cedant_name, m.header_name AS excel_name, f.field_name, "
-                        "f.dataset_type, m.mapping_version, m.is_active "
+                        "f.dataset_type, m.mapping_version, m.mapping_id, m.is_active "
                         f"FROM {webos_table(mapping_key)} m "
                         f"JOIN {webos_table('master_field')} f ON f.field_id = m.field_id "
                         f"LEFT JOIN {webos_table('oscedant_code')} c "
@@ -1200,7 +1202,7 @@ def get_column_mappings(db: Session = Depends(get_db)):
         ).mappings().all()
         cedants = db.execute(
             text(
-                "SELECT DISTINCT ON (cedant_code) cedant_code, "
+                "SELECT DISTINCT ON (cedant_code) cedant_code, cedant_short_name, "
                 "COALESCE(NULLIF(BTRIM(cedant_name), ''), cedant_code) AS cedant_name "
                 f"FROM {webos_table('oscedant_code')} "
                 "WHERE cedant_code IS NOT NULL "
@@ -1237,12 +1239,11 @@ def get_column_mappings(db: Session = Depends(get_db)):
             },
         )
 
-    version_profiles = _build_mapping_version_profiles(mapping_rows)
-    active_version_profiles = _build_mapping_version_profiles(
+    version_profiles = _build_mapping_version_profiles(
         [row for row in mapping_rows if row.get("is_active", True)]
     )
     latest_profiles = {}
-    for profile in active_version_profiles:
+    for profile in version_profiles:
         key = (profile["cedantCode"], profile["tipe_data"])
         current = latest_profiles.get(key)
         if current is None or profile["mappingVersion"] > current["mappingVersion"]:
@@ -1318,6 +1319,13 @@ def add_mapping_version(
     if not cedant_code:
         raise HTTPException(status_code=422, detail="Kode cedant wajib dipilih.")
     mapping = payload.get("mapping")
+    replacement = payload.get("replace_version")
+    if replacement is not None and (
+        not isinstance(replacement, dict)
+        or any(type(replacement.get(key)) is not int or replacement[key] < 1
+               for key in ("version_number", "version_token"))
+    ):
+        raise HTTPException(status_code=422, detail="Identitas versi mapping tidak valid.")
 
     try:
         cedant_record = db.execute(
@@ -1335,6 +1343,7 @@ def add_mapping_version(
 
         catalog = _load_field_catalog(db, dataset_type)
         normalized_mapping = _normalize_manual_mapping(mapping, catalog)
+        catalog = _register_mapped_insured(db, dataset_type, normalized_mapping, catalog)
         mapping_table = _mapping_table_for_dataset(dataset_type)
         field_by_key = {
             _mapping_key(str(field["field_name"])): field
@@ -1349,6 +1358,11 @@ def add_mapping_version(
                 )
             },
         )
+        if replacement is not None:
+            _archive_active_mapping_version(
+                db, cedant_code, dataset_type,
+                replacement["version_number"], replacement["version_token"],
+            )
         max_version = db.execute(
             text(
                 "SELECT MAX(m.mapping_version) "
@@ -1980,6 +1994,13 @@ def _write_infopack_rows(
 
 CEDANT_TARGET_SCHEMA = [
     {
+        "dbField": "insured",
+        "label": "Insured",
+        "required": False,
+        "sqlType": "TEXT",
+        "description": "Nama tertanggung",
+    },
+    {
         "dbField": "doc_no",
         "label": "Loss Ref / Document No",
         "required": True,
@@ -2194,7 +2215,7 @@ def _workflow_required_fields(dataset_type: str) -> tuple[str, ...]:
 
 def _load_field_catalog(db: Session, dataset_type: str) -> list[dict]:
     """Memuat definisi field dan tipe datanya dari master_field."""
-    return [
+    catalog = [
         dict(row)
         for row in db.execute(
             text(
@@ -2206,6 +2227,38 @@ def _load_field_catalog(db: Session, dataset_type: str) -> list[dict]:
             {"dataset_type": dataset_type},
         ).mappings()
     ]
+    if not any(field["field_name"] == "insured" for field in catalog):
+        catalog.append({
+            "field_id": None,
+            "field_name": "insured",
+            "data_type": "text",
+            "default_source": "column",
+        })
+    return catalog
+
+
+def _register_mapped_insured(db, dataset_type, mapping, catalog):
+    """Register the upload field only when a user saves an Insured mapping."""
+    if not mapping.get("insured") or any(
+        field["field_name"] == "insured" and field["field_id"] is not None
+        for field in catalog
+    ):
+        return catalog
+    db.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+        {"key": f"claim-on-duty:master-field:{dataset_type}:insured"},
+    )
+    master_field = webos_table("master_field")
+    db.execute(
+        text(
+            f"INSERT INTO {master_field} (dataset_type, field_name, data_type, default_source) "
+            "SELECT :dataset_type, 'insured', 'text', 'column' WHERE NOT EXISTS ("
+            f"SELECT 1 FROM {master_field} WHERE UPPER(BTRIM(dataset_type)) = :dataset_type "
+            "AND field_name = 'insured')"
+        ),
+        {"dataset_type": dataset_type},
+    )
+    return _load_field_catalog(db, dataset_type)
 
 
 def _target_schema_for_catalog(dataset_type: str, catalog: list[dict]) -> list[dict]:
@@ -2394,11 +2447,6 @@ def _suggest_existing_mapping(
 ) -> tuple[Optional[int], dict[str, str], set[str]]:
     """Prioritaskan versi dengan header tersimpan yang paling cocok; tahun bukan kunci."""
     mapping_table = _mapping_table_for_dataset(dataset_type)
-    active_filter = (
-        ""
-        if dataset_type.upper() == "INFOPACK"
-        else "AND m.is_active = TRUE "
-    )
     rows = db.execute(
         text(
             "SELECT m.mapping_version, f.field_name, m.header_name, "
@@ -2406,7 +2454,7 @@ def _suggest_existing_mapping(
             f"FROM {mapping_table} m "
             f"JOIN {webos_table('master_field')} f ON f.field_id = m.field_id "
             "WHERE m.cedant_code = :cedant_code "
-            f"{active_filter}"
+            "AND m.is_active = TRUE "
             "AND UPPER(BTRIM(f.dataset_type)) = :dataset_type "
             "ORDER BY m.mapping_version DESC, m.column_index"
         ),
@@ -2991,7 +3039,11 @@ def _read_workflow_raw_rows(
 
 def _mapping_field_ids(catalog: list[dict]) -> dict[str, int]:
     """Membuat lookup nama field ke ID master_field untuk penyimpanan rule."""
-    return {field["field_name"]: int(field["field_id"]) for field in catalog}
+    return {
+        field["field_name"]: int(field["field_id"])
+        for field in catalog
+        if field["field_id"] is not None
+    }
 
 
 def _upload_table_context(
@@ -3197,6 +3249,10 @@ def _select_legacy_mapping_version(
     catalog: list[dict],
 ) -> tuple[int, bool]:
     """Menggunakan ulang atau membuat versi mapping untuk alur legacy dan Infopack."""
+    db.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
+        {"lock_key": f"claim-on-duty:mapping:{context['cedant_code']}:{context['dataset_type'].upper()}"},
+    )
     mapping_table = _mapping_table_for_dataset(context["dataset_type"])
     headers = _table_headers(db, table_id)
     fingerprint = _mapping_fingerprint(mapping)
@@ -3218,6 +3274,7 @@ def _select_legacy_mapping_version(
                 f"FROM {mapping_table} m "
                 f"JOIN {webos_table('master_field')} f ON f.field_id = m.field_id "
                 "WHERE m.cedant_code = :cedant_code "
+                "AND m.is_active = TRUE "
                 "AND UPPER(BTRIM(f.dataset_type)) = :dataset_type "
                 "ORDER BY m.mapping_version DESC"
             ),
@@ -3336,6 +3393,7 @@ def _select_mapping_version(
             f"FROM {webos_table('mapping_cedant')} m "
             f"JOIN {webos_table('master_field')} f ON f.field_id = m.field_id "
             "WHERE m.cedant_code = :cedant_code "
+            "AND m.is_active = TRUE "
             "AND UPPER(BTRIM(f.dataset_type)) = :dataset_type "
             "ORDER BY m.mapping_version DESC"
         ),
@@ -3489,7 +3547,7 @@ def _delete_cedant_result_period(
     year: int,
 ) -> int:
     """Menghapus hasil rekonsiliasi cedant untuk periode yang akan diganti."""
-    preparer = db.get_bind().dialect.identifier_preparer
+    preparer = text_identifier_preparer(db)
     quoted_table = preparer.quote(table_name)
     quoted_schema = preparer.quote_schema(RESULT_SCHEMA)
     result = db.execute(
@@ -3624,7 +3682,7 @@ def _write_cedant_result_rows(
     )
 
     if is_infopack:
-        preparer = db.get_bind().dialect.identifier_preparer
+        preparer = text_identifier_preparer(db)
         db.execute(text(
             f"ALTER TABLE {preparer.quote_schema(RESULT_SCHEMA)}.{preparer.quote(table_name)} "
             "ADD COLUMN IF NOT EXISTS treaty_type TEXT"
@@ -3753,7 +3811,7 @@ def _write_cedant_result_rows(
         "sheet_name",
         *(["treaty_type"] if is_infopack else []),
     ]
-    preparer = db.get_bind().dialect.identifier_preparer
+    preparer = text_identifier_preparer(db)
     quoted_table = preparer.quote(table_name)
     quoted_schema = preparer.quote_schema(RESULT_SCHEMA)
     quoted_columns = ", ".join(preparer.quote(column) for column in insert_columns)
@@ -4025,7 +4083,7 @@ def _write_infopack_result_rows(
         "file_name",
         "sheet_name",
     ]
-    preparer = db.get_bind().dialect.identifier_preparer
+    preparer = text_identifier_preparer(db)
     quoted_table = preparer.quote(table_name)
     quoted_schema = preparer.quote_schema(RESULT_SCHEMA)
     quoted_columns = ", ".join(preparer.quote(column) for column in insert_columns)
@@ -4474,6 +4532,10 @@ def _auto_match_headers_for_sheet(
             m = _match_header_by_patterns(columns, DOC_NO_PATTERNS)
             if m:
                 matched["doc_no"] = m
+        if not matched.get("title") and not has_mapping_rule("title", "insured"):
+            m = _match_header_by_patterns(columns, INSURED_PATTERNS + (r"^Name_TTG$",))
+            if m:
+                matched["title"] = m
         if not matched.get("outstanding") and not has_mapping_rule("outstanding"):
             m = _match_header_by_patterns(columns, OUTSTANDING_PATTERNS)
             if m:
@@ -4493,6 +4555,65 @@ def _auto_match_headers_for_sheet(
 # ═══════════════════════════════════════════════════════════
 # POST /api/master/inspect
 # ═══════════════════════════════════════════════════════════
+
+def _archive_active_mapping_version(
+    db: Session, cedant_code: str, dataset_type: str, mapping_version: int, version_token: int
+) -> int:
+    """Archive a version while the caller holds the cedant and dataset lock."""
+    mapping_table = _mapping_table_for_dataset(dataset_type)
+    fields_table = webos_table("master_field")
+    params = {"cedant_code": cedant_code, "dataset_type": dataset_type, "version": mapping_version}
+    version_scope = (
+        "m.cedant_code = :cedant_code AND m.mapping_version = :version "
+        "AND m.field_id = f.field_id AND UPPER(BTRIM(f.dataset_type)) = :dataset_type AND m.is_active = TRUE"
+    )
+    current_token = db.execute(
+        text(f"SELECT MAX(m.mapping_id) FROM {mapping_table} m JOIN {fields_table} f ON {version_scope}"),
+        params,
+    ).scalar()
+    if current_token is None:
+        raise HTTPException(status_code=404, detail="Versi mapping sudah tidak tersedia. Muat ulang halaman.")
+    if int(current_token) != version_token:
+        raise HTTPException(status_code=409, detail="Versi mapping sudah berubah. Muat ulang halaman.")
+    archived = db.execute(
+        text(f"UPDATE {mapping_table} m SET is_active = FALSE FROM {fields_table} f WHERE {version_scope}"),
+        params,
+    ).rowcount
+    return archived
+
+
+@router.delete("/mappings/{mapping_version}", summary="Arsipkan versi mapping tanpa mengubah riwayat upload")
+def delete_mapping_version(
+    mapping_version: int,
+    cedant_code: str = Query(..., min_length=1),
+    dataset_type: str = Query(...),
+    version_token: int = Query(..., gt=0),
+    db: Session = Depends(get_db),
+    session_id: str = Depends(get_session_id),
+):
+    dataset_type = dataset_type.strip().upper()
+    cedant_code = cedant_code.strip()
+    if dataset_type not in {"OS CEDANT", "INFOPACK"} or not cedant_code or mapping_version < 1:
+        raise HTTPException(status_code=422, detail="Identitas versi mapping tidak valid.")
+
+    try:
+        db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
+            {"lock_key": f"claim-on-duty:mapping:{cedant_code}:{dataset_type}"},
+        )
+        archived = _archive_active_mapping_version(
+            db, cedant_code, dataset_type, mapping_version, version_token
+        )
+        db.commit()
+        return {"archived_fields": archived}
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as exc:
+        db.rollback()
+        logger.exception("Failed deleting mapping version")
+        raise HTTPException(status_code=500, detail="Gagal menghapus versi mapping.") from exc
+
 
 @router.post("/inspect", summary="Scan sheet dan seluruh header kolom dari file Excel sebelum disimpan")
 async def inspect_master_excel(
@@ -5451,6 +5572,9 @@ def confirm_upload_table_mapping(
             raise HTTPException(status_code=422, detail="Sheet tidak memiliki raw row untuk diproses.")
 
         table = _target_table(context["dataset_type"])
+        catalog = _register_mapped_insured(
+            db, context["dataset_type"].upper(), mapping, catalog
+        )
         version, created_version = _select_mapping_version(
             db, context, table_id, mapping, catalog
         )
@@ -6484,6 +6608,12 @@ def _raw_cell_lookups_for_master_rows(
     return raw_lookup, raw_lookup_by_excel_row, headers
 
 
+def _mapped_insured_value(row, field_map):
+    """Read only the mapped insured field, including its intentional empty value."""
+    column = field_map.get("insured") or field_map.get("title")
+    return row.get(column) if column else None
+
+
 def _master_result_field_map(db, *, cedant_code, is_infopack):
     mapping = _first_mapping_col_by_field(db, cedant_code=cedant_code, is_infopack=is_infopack)
     tables = _list_webos_result_tables(db, is_infopack=is_infopack, cedant=cedant_code)
@@ -6525,7 +6655,7 @@ def _read_master_data_from_result_tables(
     if not tables:
         return {"total": 0, "scanned_headers": [], "rows": []}
 
-    preparer = db.get_bind().dialect.identifier_preparer
+    preparer = text_identifier_preparer(db)
     quoted_schema = preparer.quote_schema(RESULT_SCHEMA)
     metadata_cf = {col.casefold() for col in RESULT_METADATA_COLUMNS}
     cedant_names = {
@@ -6623,14 +6753,10 @@ def _read_master_data_from_result_tables(
             cname = cedant_names.get(cc, cc)
             if is_infopack:
                 loss_ref_col = fmap.get("loss_ref")
-                insured_col = fmap.get("insured") or fmap.get("title")
                 gross_col = fmap.get("gross")
                 os_col = fmap.get("surplus_outstanding") or fmap.get("qs_outstanding")
-                title_val = str(
-                    (row.get(insured_col) if insured_col else None)
-                    or (row.get(loss_ref_col) if loss_ref_col else None)
-                    or ""
-                )
+                insured_value = _mapped_insured_value(row, fmap)
+                title_val = str(insured_value) if insured_value is not None else ""
                 gross_val = row.get(gross_col) if gross_col else None
                 val_val = row.get(os_col) if os_col else None
                 base_row_data = {
@@ -6642,6 +6768,7 @@ def _read_master_data_from_result_tables(
                     "surplus_outstanding": str(row.get(fmap.get("surplus_outstanding"))) if row.get(fmap.get("surplus_outstanding")) is not None else "",
                     "qs_outstanding": str(row.get(fmap.get("qs_outstanding"))) if row.get(fmap.get("qs_outstanding")) is not None else "",
                     "title": title_val,
+                    "insured": title_val,
                     "value": str(val_val) if val_val is not None else "",
                     "row_index": row.get("excel_row_number"),
                     "month": row.get("reporting_month"),
@@ -6896,7 +7023,7 @@ def get_master_data(
                 **full_cols,
                 "cedant_code": r.get("cedant_code"), "class_code": r.get("class_code"),
                 "cedant_name": r.get("cedant_name"),
-                "title": r.get("title"), "value": r.get("value"),
+                "title": r.get("title"), "insured": r.get("title"), "value": r.get("value"),
                 "row_index": r.get("row_index"), "month": r.get("month"), "year": r.get("year"),
                 "file_name": r.get("file_name"), "sheet": r.get("sheet_name"),
                 "upload_batch_id": r.get("upload_batch_id"),
@@ -7220,7 +7347,7 @@ def delete_activity_log_file(
         if short_name and table_ids:
             res_table = result_table_name(str(short_name), str(batch["dataset_type"] or "OS CEDANT"))
             if _optional_table_exists(db, res_table, schema=RESULT_SCHEMA):
-                preparer = db.get_bind().dialect.identifier_preparer
+                preparer = text_identifier_preparer(db)
                 deleted = db.execute(
                     text(
                         f"DELETE FROM {preparer.quote_schema(RESULT_SCHEMA)}.{preparer.quote(res_table)} "

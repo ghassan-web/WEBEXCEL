@@ -194,6 +194,19 @@ export async function addColumnMappingVersion(payload) {
   return handleResponse(res);
 }
 
+export async function deleteColumnMappingVersion({ cedantCode, datasetType, versionNumber, versionToken }) {
+  const params = new URLSearchParams({
+    cedant_code: cedantCode,
+    dataset_type: datasetType,
+    version_token: String(versionToken),
+  });
+  const res = await fetch(`${BASE_URL}/api/master/mappings/${versionNumber}?${params}`, {
+    method: "DELETE",
+    headers: sessionHeaders(),
+  });
+  return handleResponse(res);
+}
+
 /** POST /api/master/inspect — scan sheets, headers, samples, and auto-mapping */
 export async function inspectMasterFile(formData) {
   const res = await fetch(`${BASE_URL}/api/master/inspect`, {

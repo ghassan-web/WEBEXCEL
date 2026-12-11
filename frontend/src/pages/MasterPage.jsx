@@ -178,7 +178,7 @@ export default function MasterPage() {
         cob: displayValue(d.cob),
         gross: displayValue(d.gross),
         tsi: displayValue(d.tsi),
-        title: displayValue(d.title || r.primary_key_value),
+        title: displayValue(d.title ?? d.insured ?? ""),
         value: displayValue(d.value),
         period: [r.bulan, r.tahun].filter(Boolean).join("/"),
       };
@@ -596,7 +596,7 @@ export default function MasterPage() {
                   const numeric=v=>v===null||v===undefined||v===''?'—':Number.isFinite(Number(v))?Number(v).toLocaleString('id-ID',{minimumFractionDigits:2,maximumFractionDigits:2}):String(v);
                   const editable=(field)=>editing&&String(r.id).includes(':')?<button type="button" className="rounded border border-dashed border-[var(--color-brand-line)] bg-[var(--color-brand-soft)] px-2 py-1 text-[var(--color-brand)] whitespace-nowrap" aria-label={`Edit ${field} ${r.id}`} onClick={()=>setCorrection({row:{...r,field,value:d[field]||''}})}>{d[field]||'—'} ✎</button>:(d[field]||'—');
                   const cells=[r.cedant||d.cedant_code,r.cedant_name||d.cedant_name,d.loss_ref||d.doc_no||(activeTab==='os'?r.primary_key_value:''),editable('class_code')];
-                  if(activeTab==='infopack')cells.push(d.title||d.insured||'—');
+                  if(activeTab==='infopack')cells.push((d.title ?? d.insured) || '—');
                   cells.push(editable('dol'));
                   if(activeTab==='os')cells.push(d.currency||'—',numeric(d.outstanding));
                   else cells.push(numeric(d.gross),numeric(d.surplus_outstanding),numeric(d.qs_outstanding));

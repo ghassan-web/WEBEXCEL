@@ -1,7 +1,7 @@
 import { useState, useRef, useMemo, useEffect } from "react";
 import InfopackHeaderPreview from "../components/InfopackHeaderPreview";
 import ClassCodeSource from "../components/ClassCodeSource";
-import { fixedClassCode, fixedCurrency, sheetFixedValues, hasSheetFixedValues } from "../utils/sheetClassCode";
+import { fixedClassCode, fixedCurrency, sheetFixedValues } from "../utils/sheetClassCode";
 import { REVIEW_LABELS, reviewSignature, updateSheetDraft, allSelectedReviewed, selectedConfirmations } from "../utils/selectedSheetReview";
 import { useColumnMappings } from "../hooks/useColumnMappings";
 import {
@@ -87,6 +87,14 @@ export const TARGET_SEARCH_COLUMNS = [
     sqlType: "NUMERIC",
     description: "Nilai cadangan klaim outstanding",
     patterns: [/outstanding/i, /\bnet\s*os\b/i, /\bos\s*amount\b/i],
+  },
+  {
+    dbField: "insured",
+    label: "Insured",
+    required: false,
+    sqlType: "TEXT",
+    description: "Nama tertanggung",
+    patterns: [/insured/i, /policyholder/i, /assured/i, /tertanggung/i, /^name_ttg$/i],
   },
   {
     dbField: "dol",
@@ -395,13 +403,12 @@ export default function ComparePage({ onNavigate }) {
     pendingAction: null, // 'inspect' | 'prepare'
     pendingFile: null,
     pendingCedant: null,
-    skipSelected: false,
   });
 
   const isInfopack = activeTab === "infopack";
-  const selectedReviewMode = sheetScope === "selected";
+  const reviewSheets = inspectData?.scanned_sheets ?? inspectData?.available_sheets ?? [];
   const activeReviewMatches = sheetReviews[selectedSheet]?.signature === reviewSignature(mapping, inspectData?.sheet_columns?.[selectedSheet] || [], headerRanges[selectedSheet]);
-  const selectionReviewed = allSelectedReviewed(processingSheets, sheetReviews) && activeReviewMatches;
+  const selectionReviewed = allSelectedReviewed(reviewSheets, sheetReviews) && activeReviewMatches;
   const tipeData = isInfopack ? "Infopack" : "OS Cedant";
   const targetSearchColumns = isInfopack
     ? inspectData?.target_schema?.length
@@ -499,7 +506,7 @@ export default function ComparePage({ onNavigate }) {
   useEffect(() => {
     if (!inspectData || inspectData.list_only || !selectedSheet) return;
     setSheetReviews((previous) => updateSheetDraft(previous, selectedSheet, mapping, scannedColumns, headerRanges[selectedSheet]));
-  }, [selectedReviewMode, inspectData, selectedSheet, mapping, scannedColumns, headerRanges]);
+  }, [inspectData, selectedSheet, mapping, scannedColumns, headerRanges]);
 
   /* ── Jalankan Header Scanner (/api/master/inspect) dengan dukungan password opsional ── */
   const runInspectFile = async (rawFile, activeCedantObj, passwordValue = "", options = {}) => {
@@ -587,7 +594,6 @@ export default function ComparePage({ onNavigate }) {
           pendingFile: rawFile,
           pendingCedant: activeCedantObj,
           inspectOptions: options,
-          skipSelected: false,
         });
         setInspectData(null);
         return false;
@@ -793,7 +799,7 @@ export default function ComparePage({ onNavigate }) {
   const missingRequiredCount = missingRequiredTargets.length;
 
   const decideSelectedSheet = (status) => {
-    if (!selectedReviewMode || submitting) return;
+    if (!selectedSheet || submitting) return;
     if (status === "confirmed" && (headerPreviewDirty || missingRequiredCount > 0 || scannedColumns.length === 0)) {
       setErrorMessage("Periksa preview header dan petakan field wajib sheet ini sebelum konfirmasi.");
       return;
@@ -805,18 +811,14 @@ export default function ComparePage({ onNavigate }) {
   };
 
   /* ── Eksekusi Simpan ke Master Database (Step 2 -> Step 3) ── */
-  const executeUpload = async ({ skipSelected = false, passwordOverride = null } = {}) => {
-    if (!file) return;
-    if (selectedReviewMode && (!selectionReviewed || headerPreviewDirty && sheetReviews[selectedSheet]?.status === "confirmed")) {
+  const executeUpload = async ({ passwordOverride = null } = {}) => {
+    if (!file || submitting) return;
+    if (!inspectData || inspectData.list_only || !reviewSheets.length) {
+      setErrorMessage("Jalankan scan sheet terlebih dahulu.");
+      return;
+    }
+    if (!selectionReviewed || (headerPreviewDirty && sheetReviews[selectedSheet]?.status === "confirmed")) {
       setErrorMessage("Periksa setiap tab dan pilih Konfirmasi, Tinjau nanti, atau Tidak dipakai sebelum memproses.");
-      return;
-    }
-    if (!selectedReviewMode && !skipSelected && (headerPreviewDirty)) {
-      setErrorMessage("Periksa dan terapkan batas header terlebih dahulu.");
-      return;
-    }
-    if (sheetScope === "selected" && (!processingSheets.length || !inspectData || inspectData.list_only)) {
-      setErrorMessage("Pilih sheet dan jalankan scan terlebih dahulu.");
       return;
     }
     if (isInfopack && !treatyType) {
@@ -854,10 +856,9 @@ export default function ComparePage({ onNavigate }) {
       if (isInfopack) fd.append("treaty_type", treatyType);
         if (cedantName) fd.append("cedant", cedantName);
         if (cedantCode) fd.append("cedant_code", cedantCode);
-        if (skipSelected) fd.append("skip_sheet_name", selectedSheet);
         if (activePassword) fd.append("excel_password", activePassword);
         fd.append("file", file);
-        if (hasSheetFixedValues(mapping) || Object.values(sheetReviews).some(r=>hasSheetFixedValues(r.mapping))) fd.append("defer_confirmation", "true");
+        fd.append("defer_confirmation", "true");
         prepared = await prepareMasterUpload(fd, (pct) => setUploadPct(pct));
         setPreparedUpload(prepared);
       }
@@ -869,55 +870,23 @@ export default function ComparePage({ onNavigate }) {
         throw new Error("Sheet yang dipilih tidak berhasil disiapkan untuk mapping.");
       }
       setUploadPct(100);
-      if (skipSelected && selected.status === "ready") {
-        throw new Error("Sheet ini sudah diproses ke Master dan tidak dapat dilewati.");
-      }
 
       let updatedSheets = [...prepared.sheets];
       const results = [];
       const autoErrors = [];
 
-      if (selectedReviewMode) {
-        for (const sheet of updatedSheets) {
-          if (sheetReviews[sheet.sheet_name]?.status === "skipped" && !["ready", "skipped"].includes(sheet.status)) {
-            await skipMasterUploadSheet(sheet.table_id);
-            updatedSheets = updatedSheets.map((item) => item.table_id === sheet.table_id ? { ...item, status: "skipped", error_message: null } : item);
-          }
+      for (const sheet of updatedSheets) {
+        if (sheetReviews[sheet.sheet_name]?.status === "skipped" && !["ready", "skipped"].includes(sheet.status)) {
+          await skipMasterUploadSheet(sheet.table_id);
+          updatedSheets = updatedSheets.map((item) => item.table_id === sheet.table_id
+            ? { ...item, status: "skipped", error_message: null } : item);
+          setPreparedUpload({ ...prepared, sheets: updatedSheets });
         }
       }
 
-      if (skipSelected && selected.status !== "skipped") {
-        await skipMasterUploadSheet(selected.table_id);
-        updatedSheets = updatedSheets.map((item) =>
-          item.table_id === selected.table_id
-            ? { ...item, status: "skipped", error_message: null }
-            : item
-        );
-      }
-
-      const eligibleSheets = updatedSheets.filter(
-        (item) =>
-          !["ready", "skipped", "empty"].includes(item.status) &&
-          (item.mapping_complete || hasSheetFixedValues(sheetReviews[item.sheet_name]?.mapping)) &&
-          !item.error_message &&
-          item.table_id !== selected.table_id
-      );
-      const sheetsToConfirm = selectedReviewMode ? selectedConfirmations(updatedSheets, sheetReviews) : [...eligibleSheets];
-      if (
-        !selectedReviewMode && !skipSelected &&
-        !["ready", "skipped", "empty"].includes(selected.status) &&
-        missingRequiredCount === 0
-      ) {
-        sheetsToConfirm.push(selected);
-      }
-
-      for (const sheet of sheetsToConfirm) {
-        const isSelected = sheet.table_id === selected.table_id;
+      for (const sheet of selectedConfirmations(updatedSheets, sheetReviews)) {
         try {
-          const confirmed = await confirmMasterUploadMapping(
-            sheet.table_id,
-            selectedReviewMode ? sheetReviews[sheet.sheet_name].mapping : isSelected ? mapping : sheetReviews[sheet.sheet_name]?.mapping || sheet.suggested_mapping
-          );
+          const confirmed = await confirmMasterUploadMapping(sheet.table_id, sheetReviews[sheet.sheet_name].mapping);
           results.push({ ...confirmed, total_rows: sheet.total_rows });
           updatedSheets = updatedSheets.map((item) =>
             item.table_id === sheet.table_id
@@ -938,10 +907,6 @@ export default function ComparePage({ onNavigate }) {
               ? { ...item, status: "needs_review", error_message: sheetError.message }
               : item
           );
-          if (isSelected && !selectedReviewMode) {
-            setPreparedUpload({ ...prepared, sheets: updatedSheets });
-            throw sheetError;
-          }
           autoErrors.push(`${sheet.sheet_name}: ${sheetError.message}`);
         }
       }
@@ -1052,7 +1017,6 @@ export default function ComparePage({ onNavigate }) {
           pendingAction: "prepare",
           pendingFile: file,
           pendingCedant: selectedCedant,
-          skipSelected,
         });
         setCurrentStep("MAPPING");
       } else {
@@ -1081,7 +1045,6 @@ export default function ComparePage({ onNavigate }) {
       setExcelPassword(pwd);
       setPasswordModal((prev) => ({ ...prev, open: false, submitting: false }));
       await executeUpload({
-        skipSelected: passwordModal.skipSelected,
         passwordOverride: pwd,
       });
     }
@@ -1098,7 +1061,6 @@ export default function ComparePage({ onNavigate }) {
       pendingAction: null,
       pendingFile: null,
       pendingCedant: null,
-      skipSelected: false,
     });
     if (wasInspect) {
       setFile(null);
@@ -1110,13 +1072,7 @@ export default function ComparePage({ onNavigate }) {
 
   const handleExecuteSave = () => executeUpload();
 
-  const handleSkipSelectedSheet = () => {
-    if (selectedReviewMode) { decideSelectedSheet("skipped"); return; }
-    if (!window.confirm(`Tandai sheet "${selectedSheet}" sebagai tidak dipakai?`)) {
-      return;
-    }
-    executeUpload({ skipSelected: true });
-  };
+  const handleSkipSelectedSheet = () => decideSelectedSheet("skipped");
 
   const handleReviewSheet = (sheet) => {
     if (!sheet) return;
@@ -1672,7 +1628,7 @@ export default function ComparePage({ onNavigate }) {
                 <Button
                   variant="primary"
                   icon={ArrowRightIcon}
-                  disabled={!file || isInspecting || !inspectData || inspectData.list_only || (selectedReviewMode ? !inspectData.scanned_sheets?.length : scannedColumns.length === 0)}
+                  disabled={!file || isInspecting || !inspectData || inspectData.list_only || !reviewSheets.length}
                   onClick={() => setCurrentStep("MAPPING")}
                 >
                   Lanjut ke Tahap 2: Cek Kolom Excel
@@ -1690,18 +1646,18 @@ export default function ComparePage({ onNavigate }) {
       ════════════════════════════════════════════════════════════════════ */}
       {currentStep === "MAPPING" && inspectData && (
         <div className="space-y-6">
-          {selectedReviewMode && <div className="space-y-2">
-            <p className="text-xs text-[var(--color-ink-muted)]">Periksa preview dan mapping setiap sheet terpilih. {processingSheets.filter((name) => sheetReviews[name]?.status && sheetReviews[name].status !== "pending").length}/{processingSheets.length} sheet sudah ditentukan.</p>
-            <div role="tablist" aria-label="Sheet terpilih untuk ditinjau" className="flex flex-wrap gap-2">
-              {processingSheets.map((name, index) => <button key={name} id={`review-sheet-tab-${index}`} role="tab" type="button"
+          <div className="space-y-2">
+            <p className="text-xs text-[var(--color-ink-muted)]">Periksa preview dan mapping setiap sheet. {reviewSheets.filter((name) => sheetReviews[name]?.status && sheetReviews[name].status !== "pending").length}/{reviewSheets.length} sheet sudah ditentukan.</p>
+            <div role="tablist" aria-label="Sheet untuk ditinjau" className="flex flex-wrap gap-2">
+              {reviewSheets.map((name, index) => <button key={name} id={`review-sheet-tab-${index}`} role="tab" type="button"
                 aria-selected={selectedSheet === name} aria-controls="selected-sheet-review-panel" disabled={submitting}
                 onClick={() => handleSheetChange(name)}
                 className={`px-3 py-2 rounded-[var(--radius-control)] border text-left text-xs ${selectedSheet === name ? "bg-[var(--color-brand)] text-white border-[var(--color-brand)]" : "bg-[var(--color-surface)] text-[var(--color-ink)] border-[var(--color-line)]"}`}>
                 <span className="block font-semibold">{name}</span><span className="block mt-0.5 opacity-80">{REVIEW_LABELS[sheetReviews[name]?.status || "pending"]}</span>
               </button>)}
             </div>
-          </div>}
-          <div id="selected-sheet-review-panel" role={selectedReviewMode ? "tabpanel" : undefined} aria-labelledby={selectedReviewMode ? `review-sheet-tab-${processingSheets.indexOf(selectedSheet)}` : undefined} className="bg-[var(--color-surface)] rounded-[var(--radius-surface)] border border-[var(--color-line)] p-5 sm:p-6 space-y-6 font-sans shadow-[var(--shadow-card)]">
+          </div>
+          <div id="selected-sheet-review-panel" role="tabpanel" aria-labelledby={`review-sheet-tab-${reviewSheets.indexOf(selectedSheet)}`} className="bg-[var(--color-surface)] rounded-[var(--radius-surface)] border border-[var(--color-line)] p-5 sm:p-6 space-y-6 font-sans shadow-[var(--shadow-card)]">
             {/* Top File & Mapping Status Header */}
             <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4 pb-5 border-b border-[var(--color-line)]">
               <div className="space-y-2 min-w-0">
@@ -1984,14 +1940,12 @@ export default function ComparePage({ onNavigate }) {
                 <p className="text-xs font-semibold text-rose-600" role="status">
                   {isInfopack
                     ? "Field Infopack boleh berbeda antar file; petakan field yang tersedia."
-                    : "Sheet ini belum lengkap. Sheet lain yang cocok tetap diproses; sheet yang perlu mapping masuk Perlu Ditinjau."}
+                    : "Sheet ini belum lengkap. Lengkapi mapping, pilih Tinjau nanti, atau tandai Tidak Dipakai."}
                 </p>
               )}
               <div className="flex flex-wrap items-center justify-end gap-2">
-                {selectedReviewMode && <>
                   <Button variant="secondary" disabled={submitting} onClick={() => decideSelectedSheet("deferred")}>Tinjau nanti</Button>
                   <Button variant="secondary" disabled={submitting || headerPreviewDirty || missingRequiredCount > 0 || scannedColumns.length === 0} onClick={() => decideSelectedSheet("confirmed")}>Konfirmasi sheet ini</Button>
-                </>}
                 <Button
                   variant="secondary"
                   disabled={submitting}
@@ -2002,10 +1956,10 @@ export default function ComparePage({ onNavigate }) {
                 <Button
                   variant="primary"
                   icon={ArrowRightIcon}
-                  disabled={submitting || (selectedReviewMode && (!selectionReviewed || headerPreviewDirty && sheetReviews[selectedSheet]?.status === "confirmed"))}
+                  disabled={submitting || !selectionReviewed || (headerPreviewDirty && sheetReviews[selectedSheet]?.status === "confirmed")}
                   onClick={handleExecuteSave}
                 >
-                  {selectedReviewMode ? "Proses sheet terpilih" : "Proses Semua Sheet"}
+                  {sheetScope === "selected" ? "Proses sheet terpilih" : "Proses Semua Sheet"}
                 </Button>
               </div>
             </div>

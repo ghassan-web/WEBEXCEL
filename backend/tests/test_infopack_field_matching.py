@@ -18,6 +18,12 @@ def treaty(**kw):return dict({'code':'TRT-A','share':10,'kind':'Fire Surplus'},*
 class InfoPackMatching(unittest.TestCase):
     def run_match(self,rows_i=None,rows_e=None,rows_t=None,pov='infopack_vs_internal',fields=None,**kw):
         return reconcile(rows_i if rows_i is not None else [internal()],rows_e if rows_e is not None else [external()],rows_t if rows_t is not None else [treaty()],fields or ['loss_ref'],pov,**kw)
+    def test_can_match_by_cob_or_insured_without_loss_ref(self):
+        for fields in (['class_code'], ['insured'], ['class_code', 'insured']):
+            with self.subTest(fields=fields):
+                result = self.run_match([internal(loss_ref=None)], [external(loss_ref=None)], fields=fields)
+                self.assertEqual(result['summary']['total_matched'], 1)
+
     def test_share_percent_points_and_native_difference(self):
         result=self.run_match();r=result['rows'][0]['base_row']
         self.assertEqual((r['outstanding_infopack'],r['selisih'],r['selisih_idr']),(100,5,5))
@@ -67,8 +73,8 @@ class InfoPackMatching(unittest.TestCase):
     def test_blank_and_placeholder_refs_never_match(self):
         for value in ('',None,'0','TBA','VARIOUS'):
             r=self.run_match([internal(loss_ref=value)],[external(loss_ref=value)])['rows'][0]['base_row'];self.assertEqual(r['flag_match'],'NOT MATCHING');self.assertIsNone(r['selisih'])
-    def test_lossref_mandatory(self):
-        with self.assertRaises(ValueError):self.run_match(fields=['class_code'])
+    def test_at_least_one_field_is_required(self):
+        with self.assertRaises(ValueError):reconcile([internal()], [external()], [treaty()], [], 'infopack_vs_internal')
     def test_duplicate_and_unknown_fields_rejected(self):
         for fields in (['loss_ref','loss_ref'],['loss_ref','garbage']):
             with self.assertRaises(ValueError):self.run_match(fields=fields)

@@ -1,3 +1,4 @@
+import SearchableCodeSelect from "./SearchableCodeSelect";
 import { useEffect, useState } from 'react';
 import { masterCorrection, getCorrectionClasses } from '../services/api';
 
@@ -25,7 +26,24 @@ export default function MasterCorrections({dataset, cedant, options, row, onClos
       <label>Tahun<input className={control} type="number" min="1900" max="9999" value={year} readOnly={!!row} onChange={e=>change(setYear,e.target.value)}/></label>
       <label>Kolom<select className={control} value={field} disabled={!!row} onChange={e=>{change(setField,e.target.value);setFind('');setReplacement('');}}><option value="class_code">Class Code</option><option value="dol">DOL</option></select></label>
       <label>Nilai saat ini<input className={control} type={field==='dol'?'date':'text'} value={find} readOnly={!!row} placeholder="Kosong = nilai NULL/kosong" onChange={e=>change(setFind,e.target.value)}/></label>
-      <label>Ganti menjadi{field==='class_code'?<select className={control} value={replacement} onChange={e=>change(setReplacement,e.target.value)}><option value="">Pilih kode internal</option>{classes.map(c=><option key={c.class_code} value={c.class_code}>{c.class_code} · {c.class_name}</option>)}</select>:<input className={control} type="date" value={replacement} onChange={e=>change(setReplacement,e.target.value)}/>}</label>
+      <div>
+        <label htmlFor="master-correction-replacement">Ganti menjadi</label>
+        {field === 'class_code' ? (
+          <div className="mt-1">
+            <SearchableCodeSelect
+              id="master-correction-replacement"
+              options={classes.map((item) => ({ code: item.class_code, name: item.class_name }))}
+              value={replacement}
+              onChange={(value) => change(setReplacement, value)}
+              disabled={busy}
+              placeholder="Cari kode atau nama kelas"
+              clearLabel="Kosongkan pilihan"
+            />
+          </div>
+        ) : (
+          <input id="master-correction-replacement" className={control} type="date" value={replacement} onChange={(e) => change(setReplacement, e.target.value)} />
+        )}
+      </div>
     </fieldset>
     {error&&<p role="alert" className="text-sm text-[var(--color-danger)]">{error}</p>}
     {preview&&<div aria-live="polite" className="space-y-2"><p className="text-sm font-semibold">{preview.count} baris akan diubah.</p>{preview.sample.length>0&&<div className="overflow-x-auto"><table className="w-full text-xs"><thead><tr><th className="text-left p-2">Baris</th><th className="text-left p-2">Sebelum</th><th className="text-left p-2">Sesudah</th></tr></thead><tbody>{preview.sample.map(s=><tr key={s.row_id}><td className="p-2">{s.row_id}</td><td className="p-2">{s.before||'—'}</td><td className="p-2">{s.after}</td></tr>)}</tbody></table></div>}</div>}

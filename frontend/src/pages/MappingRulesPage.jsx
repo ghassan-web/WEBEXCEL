@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { useColumnMappings } from "../hooks/useColumnMappings";
-import { addColumnMappingVersion } from "../services/api";
+import { addColumnMappingVersion, deleteColumnMappingVersion } from "../services/api";
 import { PageHeader, Card, Button, Badge } from "../components/ui";
 import {
   MagnifyingGlassIcon,
@@ -9,6 +9,8 @@ import {
   PlusIcon,
   CheckIcon,
   XMarkIcon,
+  TrashIcon,
+  PencilSquareIcon,
 } from "@heroicons/react/24/outline";
 
 const DATASET_BY_TAB = {
@@ -46,6 +48,7 @@ function buildVersionGroups(versions) {
     const versionNumber = Number(profile.mappingVersion) || 1;
     const version = group.versions.get(versionNumber) || { mapping: {} };
     Object.assign(version.mapping, profile.mapping || {});
+    version.versionToken = Math.max(version.versionToken || 0, Number(profile.versionToken) || 0);
     group.versions.set(versionNumber, version);
   });
 
@@ -56,8 +59,10 @@ function buildVersionGroups(versions) {
         .map(([versionNumber, version]) => ({
           versionNumber,
           mapping: version.mapping,
+          versionToken: version.versionToken,
         }))
-        .sort((a, b) => a.versionNumber - b.versionNumber),
+        .sort((a, b) => a.versionNumber - b.versionNumber)
+        .map((version, index) => ({ ...version, displayNumber: index + 1 })),
     }))
     .sort((a, b) =>
       `${a.cedant} ${a.sheetMet}`.localeCompare(`${b.cedant} ${b.sheetMet}`),
@@ -72,7 +77,9 @@ export default function MappingRulesPage() {
   const [activeTab, setActiveTab] = useState("os");
   const [search, setSearch] = useState("");
   const [editing, setEditing] = useState(null);
+  const [versionDraft, setVersionDraft] = useState(null);
   const [savingKey, setSavingKey] = useState("");
+  const [deletingVersion, setDeletingVersion] = useState(false);
   const [saveError, setSaveError] = useState("");
   const [saveMessage, setSaveMessage] = useState("");
   const {
@@ -125,7 +132,7 @@ export default function MappingRulesPage() {
     const latestVersion = group.versions[group.versions.length - 1];
     const editKey = `${group.key}:${fieldName}`;
     const headerName = editing?.key === editKey ? editing.value.trim() : "";
-    if (!headerName) return;
+    if (!headerName || deletingVersion) return;
     if (!window.confirm("Apakah Anda yakin ingin menyimpan mapping ini sebagai versi baru?")) {
       return;
     }
@@ -152,6 +159,59 @@ export default function MappingRulesPage() {
       setSaveError(requestError.message || "Gagal menyimpan mapping.");
     } finally {
       setSavingKey("");
+    }
+  };
+
+  const saveVersionEdit = async (group, version) => {
+    if (savingKey || deletingVersion) return;
+    const mapping = Object.fromEntries(
+      Object.entries(versionDraft.mapping)
+        .map(([field, header]) => [field, String(header ?? "").trim()])
+        .filter(([, header]) => header),
+    );
+    setSavingKey(group.key);
+    setSaveError("");
+    setSaveMessage("");
+    try {
+      await addColumnMappingVersion({
+        cedant_code: group.cedantCode,
+        dataset_type: group.tipeData,
+        mapping,
+        replace_version: {
+          version_number: version.versionNumber,
+          version_token: version.versionToken,
+        },
+      });
+      setVersionDraft(null);
+      setSaveMessage("Perubahan mapping berhasil disimpan.");
+      await reload();
+    } catch (requestError) {
+      setSaveError(requestError.message || "Gagal memperbarui versi mapping.");
+    } finally {
+      setSavingKey("");
+    }
+  };
+
+  const handleDeleteMapping = async (group, version) => {
+    const label = `Mapping Ver ${version.displayNumber}`;
+    if (!window.confirm(`Hapus ${label} untuk ${group.cedant} (${group.tipeData})? Versi ini akan diarsipkan. Riwayat upload tetap tersedia.`)) return;
+    setDeletingVersion(true);
+    setSaveError("");
+    setSaveMessage("");
+    try {
+      await deleteColumnMappingVersion({
+        cedantCode: group.cedantCode,
+        datasetType: group.tipeData,
+        versionNumber: version.versionNumber,
+        versionToken: version.versionToken,
+      });
+      setEditing(null);
+      setSaveMessage(`${label} berhasil dihapus.`);
+      await reload();
+    } catch (requestError) {
+      setSaveError(requestError.message || "Gagal menghapus versi mapping.");
+    } finally {
+      setDeletingVersion(false);
     }
   };
 
@@ -197,6 +257,7 @@ export default function MappingRulesPage() {
                 setActiveTab(key);
                 setSearch("");
                 setEditing(null);
+                setVersionDraft(null);
                 setSaveError("");
                 setSaveMessage("");
               }}
@@ -252,7 +313,7 @@ export default function MappingRulesPage() {
           <div className="flex items-center gap-2 text-xs text-[var(--color-ink-muted)]">
             <InformationCircleIcon className="h-4 w-4 text-[var(--color-brand)] shrink-0" />
             <span>
-              Mapping disimpan sebagai versi baru (`mapping_id` unik) dan versi sebelumnya tetap terjaga.
+              Nomor versi mengikuti urutan tampilan. Versi yang dihapus diarsipkan dan tetap tersimpan di riwayat upload.
             </span>
           </div>
 
@@ -287,8 +348,8 @@ export default function MappingRulesPage() {
             ]),
           ].sort((a, b) => fieldLabel(a).localeCompare(fieldLabel(b)));
           const versionNumbers = group.versions.map((version) => version.versionNumber);
-          const nextVersion = Math.max(0, ...versionNumbers) + 1;
-          const latestVersion = group.versions[group.versions.length - 1];
+          const nextVersion = group.versions.length + 1;
+          const mappedFieldCount = fieldNames.filter((field) => group.versions.some((version) => version.mapping[field])).length;
 
           return (
             <Card key={group.key} padding="none" className="overflow-hidden">
@@ -312,12 +373,53 @@ export default function MappingRulesPage() {
                       <th className="px-4 py-2.5 text-left text-[var(--color-ink-muted)] whitespace-nowrap">
                         Field
                       </th>
-                      {versionNumbers.map((version) => (
+                      {group.versions.map((version) => (
                         <th
-                          key={version}
+                          key={version.versionNumber}
                           className="px-4 py-2.5 text-left text-[var(--color-brand)] whitespace-nowrap min-w-[160px]"
                         >
-                          Mapping Ver {version}
+                          <div className="flex items-center justify-between gap-2">
+                            <span>Mapping Ver {version.displayNumber}</span>
+                            {version.versionToken > 0 && (
+                              <div className="flex items-center gap-1">
+                              {versionDraft?.groupKey === group.key && versionDraft.versionNumber === version.versionNumber ? (
+                                <>
+                                  <button type="button" className="p-1 text-[var(--color-valid)]" aria-label="Simpan perubahan mapping" title="Simpan perubahan" disabled={Boolean(savingKey)} onClick={() => saveVersionEdit(group, version)}>
+                                    <CheckIcon className="h-4 w-4" aria-hidden="true" />
+                                  </button>
+                                  <button type="button" className="p-1" aria-label="Batal edit mapping" title="Batal" disabled={Boolean(savingKey)} onClick={() => setVersionDraft(null)}>
+                                    <XMarkIcon className="h-4 w-4" aria-hidden="true" />
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="inline-flex h-7 w-7 items-center justify-center rounded border border-[var(--color-line)] disabled:opacity-50"
+                                  aria-label={`Edit Mapping Ver ${version.displayNumber} untuk ${group.cedant}`}
+                                  title="Edit mapping"
+                                  disabled={loading || deletingVersion || Boolean(savingKey) || Boolean(versionDraft)}
+                                  onClick={() => {
+                                    setEditing(null);
+                                    setSaveError("");
+                                    setSaveMessage("");
+                                    setVersionDraft({ groupKey: group.key, versionNumber: version.versionNumber, mapping: { ...version.mapping } });
+                                  }}
+                                >
+                                  <PencilSquareIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                aria-label={`Hapus Mapping Ver ${version.displayNumber} untuk ${group.cedant}`}
+                                onClick={() => handleDeleteMapping(group, version)}
+                                disabled={loading || deletingVersion || Boolean(savingKey) || Boolean(versionDraft)}
+                                className="inline-flex h-7 w-7 items-center justify-center rounded border border-[var(--color-line)] text-[var(--color-danger)] hover:bg-[var(--color-danger-soft)] disabled:opacity-50"
+                              >
+                                <TrashIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                              </button>
+                              </div>
+                            )}
+                          </div>
                         </th>
                       ))}
                       <th className="px-4 py-2.5 text-left text-[var(--color-brand)] whitespace-nowrap min-w-[190px]">
@@ -345,7 +447,22 @@ export default function MappingRulesPage() {
                               key={version.versionNumber}
                               className="px-4 py-2.5 text-[var(--color-ink-body)] whitespace-nowrap"
                             >
-                              {version.mapping[fieldName] || (
+                              {versionDraft?.groupKey === group.key && versionDraft.versionNumber === version.versionNumber ? (
+                                <input
+                                  aria-label={fieldLabel(fieldName)}
+                                  placeholder="Nama kolom Excel"
+                                  value={versionDraft.mapping[fieldName] ?? ""}
+                                  disabled={Boolean(savingKey)}
+                                  onChange={(event) => {
+                                    const header = event.target.value;
+                                    setVersionDraft((draft) => ({
+                                      ...draft,
+                                      mapping: { ...draft.mapping, [fieldName]: header },
+                                    }));
+                                  }}
+                                  className="w-full min-w-32 rounded border border-[var(--color-line)] bg-[var(--color-surface)] px-2 py-1"
+                                />
+                              ) : version.mapping[fieldName] || (
                                 <span className="text-[var(--color-ink-faint)]">—</span>
                               )}
                             </td>
@@ -396,7 +513,7 @@ export default function MappingRulesPage() {
                               <button
                                 type="button"
                                 onClick={() => startEditing(group, fieldName)}
-                                disabled={Boolean(savingKey)}
+                                disabled={Boolean(savingKey) || Boolean(versionDraft)}
                                 className="inline-flex h-7 w-7 items-center justify-center rounded-[var(--radius-control)] border border-[var(--color-brand-line)] bg-[var(--color-brand-soft)] text-[var(--color-brand)] hover:opacity-85 disabled:opacity-40 cursor-pointer transition-opacity"
                                 aria-label={`Tambah mapping ${fieldLabel(fieldName)}`}
                                 title="Tambah mapping ke versi baru"
@@ -426,13 +543,11 @@ export default function MappingRulesPage() {
                 <span>
                   Versi aktif:{" "}
                   <strong className="text-[var(--color-ink)]">
-                    {latestVersion ? `Mapping Ver ${latestVersion.versionNumber}` : "Belum ada"}
+                    {group.versions.map((version) => "Mapping Ver " + version.displayNumber).join(", ") || "Belum ada"}
                   </strong>
                 </span>
                 <span className="text-[var(--color-valid)] font-semibold">
-                  {latestVersion
-                    ? `${Object.keys(latestVersion.mapping).length} field terpetakan`
-                    : "Tambah mapping pertama"}
+                  {mappedFieldCount} field terpetakan
                 </span>
               </div>
             </Card>

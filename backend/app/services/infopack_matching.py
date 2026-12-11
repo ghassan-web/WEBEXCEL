@@ -30,10 +30,19 @@ def result_columns(pov):
             'selisih','selisih_idr','status_perhitungan']
 
 
+def validate_match_fields(fields):
+    if (
+        not isinstance(fields, list)
+        or not fields
+        or any(not isinstance(field, str) or field not in FIELDS for field in fields)
+        or len(fields) != len(set(fields))
+    ):
+        raise ValueError('Pilih minimal satu field pencocokan yang valid dan tidak berulang.')
+
+
 def reconcile_infopack(internal, infopack, treaties, fields, pov, *, class_aliases=None, limit=1000, max_pairs=250000):
     if pov not in {'internal_vs_infopack','infopack_vs_internal'}: raise ValueError('POV InfoPack tidak dikenal.')
-    if not isinstance(fields,list) or 'loss_ref' not in fields or len(fields)!=len(set(fields)) or any(f not in FIELDS for f in fields):
-        raise ValueError('Loss Ref wajib dipilih. Tambahan field harus valid dan tidak berulang.')
+    validate_match_fields(fields)
     aliases = class_aliases or {}
     def key(row):
         p = period(row); scope = normalized(row.get('scope_cedant_code') or row.get('cedant_code'))

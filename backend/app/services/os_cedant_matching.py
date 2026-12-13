@@ -5,7 +5,7 @@ from decimal import Decimal, InvalidOperation
 import re
 
 FIELDS = {'loss_ref':'Loss Ref', 'class_code':'COB', 'dol':'Date of Loss (DOL)', 'insured':'Insured', 'currency':'Currency', 'cedant_name':'Cedant'}
-INTERNAL_COLUMNS = {'cedant_code':('cedant','cedant_code'), 'loss_ref':('loss_ref',), 'class_code':('class','class_code','cob'), 'dol':('loss_date','dol'), 'insured':('insured',), 'currency':('currency',), 'outstanding':('net',), 'os_rate':('os_rate',), 'broker':('broker',), 'year':('os_year',), 'month':('os_month',)}
+INTERNAL_COLUMNS = {'cedant_code':('cedant','cedant_code'), 'loss_ref':('loss_ref',), 'class_code':('class','class_code','cob'), 'dol':('loss_date','dol'), 'insured':('insured',), 'currency':('currency',), 'outstanding':('net',), 'net':('net',), 'ourloss':('ourloss',), 'os_doc':('os_doc',), 'os_rate':('os_rate',), 'broker':('broker',), 'year':('os_year',), 'month':('os_month',)}
 
 def result_columns(pov):
     sides = ('internal','cedant') if pov == 'internal_vs_cedant' else ('cedant','internal')

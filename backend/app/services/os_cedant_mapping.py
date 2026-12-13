@@ -1,7 +1,9 @@
 """Database adapters for field-based OS Cedant preview. SELECT only."""
 from fastapi import HTTPException
+from .sql_identifiers import text_identifier_preparer
 from sqlalchemy import text
 from .os_cedant_matching import FIELDS, INTERNAL_COLUMNS, normalized, period, reconcile
+from .outstanding_basis import add_trial_filter, reconcile_bases, require_basis_columns, selected_basis
 from .cedant_result_schema import resolve_result_columns, result_table_name
 
 
@@ -10,7 +12,7 @@ def field_plan(db, fsi_db, table_name, *, result_schema, webos_table, list_colum
         raise HTTPException(status_code=422,detail='Pilih tabel hasil OS Cedant untuk pencocokan berbasis field.')
     allowed=db.execute(text("SELECT table_name FROM information_schema.tables WHERE table_schema=:schema AND table_type='BASE TABLE' AND table_name=:table"),{'schema':result_schema,'table':table_name}).scalar()
     if not allowed:raise HTTPException(status_code=404,detail='Tabel OS Cedant tidak ditemukan.')
-    prep=db.get_bind().dialect.identifier_preparer
+    prep=text_identifier_preparer(db)
     quoted=f'{prep.quote_schema(result_schema)}.{prep.quote(table_name)}'
     codes=db.execute(text(f'SELECT DISTINCT cedant_code FROM {quoted} WHERE cedant_code IS NOT NULL LIMIT 2')).scalars().all()
     if len(codes)!=1:raise HTTPException(status_code=422,detail='Tabel hasil harus berisi data untuk tepat satu cedant sebelum dibandingkan.')
@@ -52,8 +54,11 @@ def run_preview(db,fsi_db,payload,*,plan,internal_columns,fsi_schema,fsi_table,w
         raise HTTPException(status_code=422,detail='Pilih minimal satu field pencocokan yang valid tanpa duplikasi.')
     for item in describe_fields(plan,internal_columns):
         if item['value'] in fields and not item['available']:raise HTTPException(status_code=422,detail=f"Mapping atau kolom {item['label']} belum tersedia pada kedua sumber.")
-    if not plan['external'].get('outstanding') or not internal_columns.get('outstanding'):
-        raise HTTPException(status_code=422,detail='Mapping Outstanding cedant dan kolom NET internal wajib tersedia untuk membandingkan nominal.')
+    basis = selected_basis(payload, 'net')
+    basis_requested = 'internal_basis' in payload
+    require_basis_columns(basis, internal_columns)
+    if not plan['external'].get('outstanding'):
+        raise HTTPException(status_code=422, detail='Mapping Outstanding cedant belum tersedia.')
     if not all(plan['external'].get(f) and internal_columns.get(f) for f in ('year','month')):
         raise HTTPException(status_code=422,detail='Kolom periode kedua sumber wajib tersedia untuk mencegah pencocokan lintas bulan.')
     where=[];params={}
@@ -76,8 +81,10 @@ def run_preview(db,fsi_db,payload,*,plan,internal_columns,fsi_schema,fsi_table,w
     periods=sorted({period(r) for r in external if period(r)})
     if len(periods)>240:raise HTTPException(status_code=422,detail='Pilih periode tabel cedant untuk membatasi pembacaan internal.')
     if not periods:
-        return reconcile([],external,fields,payload['pov'],limit=limit)
-    prep=fsi_db.get_bind().dialect.identifier_preparer
+        def compare_empty(rows):
+            return reconcile(rows, external, fields, payload['pov'], limit=limit)
+        return reconcile_bases([], basis, compare_empty) if basis_requested else compare_empty([])
+    prep=text_identifier_preparer(fsi_db)
     # Bind every value; identifiers only come from database introspection.
     q=lambda c:prep.quote(c)
     conditions=[];internal_params={}
@@ -103,6 +110,8 @@ def run_preview(db,fsi_db,payload,*,plan,internal_columns,fsi_schema,fsi_table,w
         internal_params['extra_filter']='%'+cedant_filter.casefold()+'%'
         wheres.append('('+' OR '.join(f'LOWER(CAST({q(c)} AS TEXT)) LIKE :extra_filter' for c in scoped)+')')
     source=f'{prep.quote_schema(fsi_schema)}.{q(fsi_table)}'
+    if basis_requested:
+        add_trial_filter(wheres, internal_params, periods, internal_columns, q)
     internal_raw=fsi_db.execute(text(f'SELECT * FROM {source} WHERE '+' AND '.join(wheres)),internal_params).mappings().all()
     internal=[standard(r,internal_columns) for r in internal_raw]
     names={normalized(r['cedant_code']):r['cedant_name'] for r in db.execute(text(f"SELECT cedant_code,cedant_name FROM {webos_table('oscedant_code')}")).mappings()}
@@ -118,7 +127,10 @@ def run_preview(db,fsi_db,payload,*,plan,internal_columns,fsi_schema,fsi_table,w
         for v in [r['class_code'],r['class_name']]:
             if normalized(v):alias_candidates.setdefault(normalized(v),set()).add(canonical)
     aliases={name:next(iter(codes)) for name,codes in alias_candidates.items() if len(codes)==1}
-    try:result=reconcile(internal,external,fields,payload['pov'],class_aliases=aliases,limit=limit)
+    def compare(rows):
+        return reconcile(rows, external, fields, payload['pov'], class_aliases=aliases, limit=limit)
+    try:
+        result = reconcile_bases(internal, basis, compare) if basis_requested else compare(internal)
     except ValueError as exc:raise HTTPException(status_code=422,detail=str(exc)) from exc
-    result['summary'].update(result_table=plan['table_name'],master_outstanding_col=internal_columns['outstanding'],cedant_outstanding_col=plan['external']['outstanding'])
+    result['summary'].update(result_table=plan['table_name'],master_outstanding_col=basis if basis_requested else internal_columns['outstanding'],cedant_outstanding_col=plan['external']['outstanding'])
     return result

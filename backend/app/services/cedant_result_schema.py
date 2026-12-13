@@ -1,6 +1,8 @@
 import re
+from .header_archive import header_owner
 
 from fastapi import HTTPException
+from .sql_identifiers import text_identifier_preparer
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -133,6 +135,7 @@ def load_header_library_columns(
     dataset_type: str = "OS CEDANT",
 ) -> list[dict]:
     """Memuat seluruh header dari header_library untuk cedant dan dataset terkait."""
+    owner_id = header_owner(db, table_id)
     normalized_dataset_type = (
         "INFOPACK"
         if str(dataset_type).strip().upper() in {"INFOPACK", "INFO_PACK", "INFO-PACK"}
@@ -156,7 +159,7 @@ def load_header_library_columns(
         {
             "cedant_code": cedant_code,
             "dataset_type": normalized_dataset_type,
-            "table_id": table_id,
+            "table_id": owner_id,
         },
     ).all()
     entries: list[dict] = []
@@ -173,6 +176,8 @@ def load_header_library_columns(
                 row[2],
                 row[3],
             )
+        if int(row_table_id) == owner_id:
+            row_table_id = table_id  # Current source columns belong to this logical upload.
         if orig_header is None or not str(orig_header).strip():
             continue
         entries.append(
@@ -265,7 +270,7 @@ def sql_type_for_field(data_type: str) -> tuple[str, set[str]]:
 
 
 def _quoted_table(db: Session, table_name: str) -> str:
-    preparer = db.get_bind().dialect.identifier_preparer
+    preparer = text_identifier_preparer(db)
     return f"{preparer.quote_schema(RESULT_SCHEMA)}.{preparer.quote(table_name)}"
 
 
@@ -502,7 +507,7 @@ def _create_table(
     table_name: str,
     source_columns: dict[str, dict],
 ) -> None:
-    preparer = db.get_bind().dialect.identifier_preparer
+    preparer = text_identifier_preparer(db)
     quote = preparer.quote
     constraints = [
         f"CONSTRAINT {quote(f'fk_{table_name[:40]}_cedant')} "
@@ -714,7 +719,7 @@ def ensure_result_table(
             db.execute(
                 text(
                     f"ALTER TABLE {_quoted_table(db, table_name)} "
-                    f"ADD COLUMN {db.get_bind().dialect.identifier_preparer.quote(header)} "
+                    f"ADD COLUMN {text_identifier_preparer(db).quote(header)} "
                     f"{details['sql_type']}"
                 )
             )

@@ -1,4 +1,6 @@
 import { useState, useEffect, useCallback } from "react";
+import { sheetFixedValues } from "../utils/sheetClassCode";
+import ClassCodeSource from "../components/ClassCodeSource";
 import InfopackHeaderPreview from "../components/InfopackHeaderPreview";
 import {
   getActivityLogHeaders,
@@ -189,6 +191,7 @@ function ReviewUploadModal({
                           <span className="text-[var(--color-danger)]">Wajib</span>
                         )}
                       </span>
+                      {['class_code','cob','currency'].includes(field.field_name) ? <ClassCodeSource kind={field.field_name==='currency'?'currency':'class'} key={selectedSheet?.table_id} sheetName={selectedSheet?.sheet_name} value={mapping?.[field.field_name]||''} disabled={saving} onChange={value=>onChangeMapping(field.field_name,value)} options={candidates.map(c=>({value:c.header,label:sourceHeaderLabel(c),disabled:usedHeaders.has(String(c.header).trim().toLowerCase())}))} /> : (
                       <select
                         value={mapping?.[field.field_name] || ""}
                         onChange={(event) => onChangeMapping(field.field_name, event.target.value)}
@@ -210,6 +213,7 @@ function ReviewUploadModal({
                           );
                         })}
                       </select>
+                      )}
                       {selected?.sample_values?.length > 0 && (
                         <span className="block mt-1 text-[10px] text-[var(--color-ink-muted)] truncate">
                           Contoh: {selected.sample_values.slice(0, 3).join(", ")}
@@ -249,7 +253,7 @@ function ReviewUploadModal({
             variant="primary"
             onClick={onConfirm}
             loading={saving}
-            disabled={loading || !mappingData || missingRequired || headerDirty || mappingData?.header_review_required}
+            disabled={loading || !mappingData || missingRequired || headerDirty}
           >
             Simpan & Proses
           </Button>
@@ -656,7 +660,7 @@ export default function ActivityLogPage({ initialTab }) {
     if (password) fd.append("excel_password", password);
     const result = await reparseInfopackHeader(reviewSheet.table_id, fd);
     setReviewData(result);
-    setReviewMapping(result.suggested_mapping || {});
+    setReviewMapping(previous => ({...(result.suggested_mapping||{}),...sheetFixedValues(previous)}));
     setReviewHeaderDirty(false);
     return result;
     } finally { setReviewSaving(false); }

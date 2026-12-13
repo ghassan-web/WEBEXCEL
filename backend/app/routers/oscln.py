@@ -14,6 +14,7 @@ import re
 from typing import Any, Optional
 
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, UploadFile
+from ..services.sql_identifiers import text_identifier_preparer
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -27,6 +28,7 @@ from ..models import (
 )
 from ..services.excel_service import ingest_csv
 from ..models.database import webos_table
+from ..services.infopack_matching_db import fields_response as infopack_fields_response, run_infopack_preview
 from ..services.os_cedant_mapping import field_plan, source_columns, describe_fields, run_preview
 
 router = APIRouter(prefix="/api/oscln", tags=["oscln"])
@@ -62,7 +64,7 @@ def list_snapshots(
     db:         Session = Depends(get_db),
     session_id: str     = Depends(get_session_id),
 ):
-    if not _oscln_table_exists(db, "oscln_snapshots"):
+    if not _oscln_table_exists(db, "osc_oscln_snapshots", schema="public"):
         return {"total": 0, "snapshots": []}
     q     = db.query(OsclnSnapshot).filter(OsclnSnapshot.session_id == session_id)
     total = q.count()
@@ -542,7 +544,7 @@ def _list_hasil_rekonsiliasi_tables(db: Session) -> list[dict]:
         {"result_schema": RESULT_SCHEMA},
     ).scalars().all()
 
-    preparer = db.get_bind().dialect.identifier_preparer
+    preparer = text_identifier_preparer(db)
     tables = []
     for tname in table_names:
         cols = _list_table_columns(db, RESULT_SCHEMA, tname)
@@ -613,7 +615,7 @@ def get_matching_sources(
             if not fsi_columns:
                 fsi_error = f"Tabel {FSI_DB_SCHEMA}.{FSI_OSCLN_TABLE} tidak ditemukan di fsi_db."
             else:
-                preparer = fsi_db.get_bind().dialect.identifier_preparer
+                preparer = text_identifier_preparer(fsi_db)
                 quoted_fsi = (
                     f"{preparer.quote_schema(FSI_DB_SCHEMA)}."
                     f"{preparer.quote(FSI_OSCLN_TABLE)}"
@@ -644,6 +646,8 @@ def get_matching_sources(
 def os_cedant_matching_fields(result_table: str = Query(...), db: Session = Depends(get_db), fsi_db: Optional[Session] = Depends(get_fsi_db), session_id: str = Depends(get_session_id)):
     if fsi_db is None:
         raise HTTPException(status_code=503, detail="Koneksi internal belum tersedia.")
+    if result_table.startswith('webos_claim_infopack_'):
+        return infopack_fields_response(db,fsi_db,result_table,result_schema=RESULT_SCHEMA,webos_table=webos_table,list_columns=_list_table_columns,fsi_schema=FSI_DB_SCHEMA,fsi_table=FSI_OSCLN_TABLE)
     plan = field_plan(db, fsi_db, result_table, result_schema=RESULT_SCHEMA, webos_table=webos_table, list_columns=_list_table_columns)
     columns = source_columns(_list_table_columns(fsi_db, FSI_DB_SCHEMA, FSI_OSCLN_TABLE))
     return {"fields": describe_fields(plan, columns), "cedant_name": plan['company']['cedant_name'], "outstanding_available": bool(plan['external'].get('outstanding') and columns.get('outstanding'))}
@@ -705,6 +709,9 @@ def _execute_custom_matching(
     ext_cols = _list_table_columns(db, RESULT_SCHEMA, result_table)
     ext_col_names = {c["name"] for c in ext_cols}
 
+    if pov in {'internal_vs_infopack','infopack_vs_internal'}:
+        return run_infopack_preview(db,fsi_db,{**payload,'pov':pov},result_schema=RESULT_SCHEMA,webos_table=webos_table,list_columns=_list_table_columns,fsi_schema=FSI_DB_SCHEMA,fsi_table=FSI_OSCLN_TABLE,limit=preview_limit)
+
     if "match_fields" in payload:
         if pov not in {"internal_vs_cedant", "cedant_vs_internal"}:
             raise HTTPException(status_code=422, detail="Matching berbasis field ini khusus OS Cedant.")
@@ -759,7 +766,7 @@ def _execute_custom_matching(
     cedant_filter = str(payload.get("cedant_filter") or "").strip() or None
 
     # ── 1. Baca data Internal dari fsi_db (clickhouse.oscln) ──
-    fsi_preparer = fsi_db.get_bind().dialect.identifier_preparer
+    fsi_preparer = text_identifier_preparer(fsi_db)
     quoted_fsi = (
         f"{fsi_preparer.quote_schema(FSI_DB_SCHEMA)}."
         f"{fsi_preparer.quote(FSI_OSCLN_TABLE)}"
@@ -790,7 +797,7 @@ def _execute_custom_matching(
         ) from exc
 
     # ── 2. Baca data Cedant / Infopack dari RESULT_SCHEMA.<result_table> ──
-    ext_preparer = db.get_bind().dialect.identifier_preparer
+    ext_preparer = text_identifier_preparer(db)
     quoted_ext = (
         f"{ext_preparer.quote_schema(RESULT_SCHEMA)}."
         f"{ext_preparer.quote(result_table)}"
@@ -1018,12 +1025,12 @@ def save_custom_matching(
     fsi_db: Optional[Session] = Depends(get_fsi_db),
     session_id: str = Depends(get_session_id),
 ):
-    if not _oscln_table_exists(db, "comparison_jobs") or not _oscln_table_exists(db, "comparison_results"):
+    if not _oscln_table_exists(db, "osc_comparison_jobs", schema="public") or not _oscln_table_exists(db, "osc_comparison_results", schema="public"):
         raise HTTPException(
             status_code=422,
-            detail="Tabel comparison_jobs / comparison_results belum tersedia pada database ini.",
+            detail="Tabel public.osc_comparison_jobs / public.osc_comparison_results belum tersedia pada database ini.",
         )
-    if "match_fields" in payload:
+    if "match_fields" in payload or str(payload.get("pov") or "").strip() in {"internal_vs_infopack", "infopack_vs_internal"}:
         raise HTTPException(status_code=409, detail="Mode ini baru tersedia untuk Bandingkan Data. Penyimpanan matching belum diaktifkan.")
     outcome = _execute_custom_matching(db, fsi_db, payload, preview_limit=None)
     s = outcome["summary"]
@@ -1106,7 +1113,7 @@ def list_custom_matching_history(
     db: Session = Depends(get_db),
     session_id: str = Depends(get_session_id),
 ):
-    if not _oscln_table_exists(db, "comparison_jobs"):
+    if not _oscln_table_exists(db, "osc_comparison_jobs", schema="public"):
         return {"total": 0, "items": []}
     q = db.query(ComparisonJob).filter(
         ComparisonJob.session_id == session_id,

@@ -202,8 +202,8 @@ def parse_frame(raw, merges, fallback, start_row=None, end_row=None, data_ranges
             uncertain |= sum(label(v) for v in first if v) >= 2
     preview_width = min(width, 100)
     first_row = 1
-    last_row = min(len(raw), max(40, end+5, start+8))
-    preview_numbers = sorted(set(range(first_row, last_row+1)) | set(range(max(end+1, len(raw)-12), len(raw)+1)) | {n for first,last in selected_ranges for n in (first,last)})
+    last_row = len(raw)
+    preview_numbers = range(first_row, last_row + 1)
     return {'columns': headers, 'rows': rows, 'total_rows': len(rows),
             'header_start_row': start, 'header_end_row': end, 'data_ranges': selected_ranges,
             'header_preview': {'available': True, 'selection_applied': data_ranges is not None, 'header_start_row': start, 'header_end_row': end, 'needs_review': bool(uncertain), 'data_ranges': selected_ranges, 'excluded_rows': excluded, 'sheet_last_row': len(raw),

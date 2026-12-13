@@ -1,3 +1,5 @@
+import { mappingConfirmationPayload } from "../utils/sheetClassCode";
+
 /**
  * API service — wraps all calls to the FastAPI backend.
  *
@@ -11,12 +13,8 @@ import { redirectToModule } from "../utils/moduleNavigation";
 const BASE_URL = (
   import.meta.env.VITE_API_BASE_RU_CLAIMS_URL?.trim() ||
   import.meta.env.VITE_API_URL?.trim() ||
-<<<<<<< Updated upstream
-  "http://127.0.0.1:8000";
-=======
   "http://localhost:8000"
 ).replace(/\/+$/, "");
->>>>>>> Stashed changes
 
 let refreshPromise = null;
 
@@ -250,6 +248,22 @@ export async function addColumnMappingVersion(payload) {
   });
 }
 
+export async function deleteColumnMappingVersion({
+  cedantCode,
+  datasetType,
+  versionNumber,
+  versionToken,
+}) {
+  const params = new URLSearchParams({
+    cedant_code: cedantCode,
+    dataset_type: datasetType,
+    version_token: String(versionToken),
+  });
+  return apiFetch(`/api/master/mappings/${versionNumber}?${params}`, {
+    method: "DELETE",
+  });
+}
+
 export async function inspectMasterFile(formData) {
   return apiFetch("/api/master/inspect", { method: "POST", body: formData });
 }
@@ -270,26 +284,21 @@ export async function confirmMasterUploadMapping(tableId, mapping) {
   return apiFetch(`/api/master/tables/${tableId}/confirm`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ mapping }),
+    body: JSON.stringify(mappingConfirmationPayload(mapping)),
   });
 }
 
-<<<<<<< Updated upstream
 export async function getInfopackHeaderPreview(tableId) {
-  const res = await fetch(`${BASE_URL}/api/master/tables/${tableId}/header-preview`, { headers: sessionHeaders() });
-  return handleResponse(res);
+  return apiFetch(`/api/master/tables/${tableId}/header-preview`);
 }
 
 export async function reparseInfopackHeader(tableId, formData) {
-  const res = await fetch(`${BASE_URL}/api/master/tables/${tableId}/header-preview`, {
-    method: "POST", headers: sessionHeaders(), body: formData,
+  return apiFetch(`/api/master/tables/${tableId}/header-preview`, {
+    method: "POST",
+    body: formData,
   });
-  return handleResponse(res);
 }
 
-/** POST /api/master/tables/:tableId/skip — mark an unused sheet as skipped. */
-=======
->>>>>>> Stashed changes
 export async function skipMasterUploadSheet(tableId) {
   return apiFetch(`/api/master/tables/${tableId}/skip`, { method: "POST" });
 }
@@ -303,52 +312,9 @@ export async function getScannedHeaders(tipeData, cedant) {
 
 export async function getMasterData(
   tipeData,
-<<<<<<< Updated upstream
-  { cedant, search, filters = {}, skip = 0, limit = 50 } = {},
-) {
-  const params = new URLSearchParams({ skip, limit });
-  if (tipeData) params.append("tipe_data", tipeData);
-  if (cedant)   params.append("cedant", cedant);
-  if (search)   params.append("search", search);
-  for (const [field, value] of Object.entries(filters)) {
-    if (value) params.append(field, value);
-  }
-  const res = await fetch(
-    `${BASE_URL}/api/master/data?${params}`,
-    { headers: sessionHeaders() },
-  );
-  return handleResponse(res);
-}
-
-/** GET /api/master/jobs */
-export async function listUploadJobs(skip = 0, limit = 20) {
-  const res = await fetch(
-    `${BASE_URL}/api/master/jobs?skip=${skip}&limit=${limit}`,
-    { headers: sessionHeaders() },
-  );
-  return handleResponse(res);
-}
-
-/** Ambil riwayat file Activity Log melalui route kompatibilitas backend. */
-export async function getActivityLogFiles(tipeData, { skip = 0, limit = 50 } = {}) {
-  const params = new URLSearchParams({ skip, limit });
-  if (tipeData) params.append("tipe_data", tipeData);
-  const res = await fetch(
-    `${BASE_URL}/api/master/library?${params}`,
-    { headers: sessionHeaders() },
-  );
-  return handleResponse(res);
-}
-
-/** Ambil header Activity Log, termasuk header berulang per file/sheet. */
-export async function getActivityLogHeaders(
-  tipeData,
-  { cedant, search, skip = 0, limit = 50 } = {},
-=======
   { cedant, search, filters = {}, skip = 0, limit = 50 } = {}
->>>>>>> Stashed changes
 ) {
-  const params = new URLSearchParams({ skip, limit });
+  const params = new URLSearchParams({ skip, limit, source_results: "true" });
   if (tipeData) params.append("tipe_data", tipeData);
   if (cedant) params.append("cedant", cedant);
   if (search) params.append("search", search);
@@ -368,6 +334,8 @@ export async function getLibrary(tipeData, { skip = 0, limit = 50 } = {}) {
   return apiFetch(`/api/master/library?${params}`);
 }
 
+export const getActivityLogFiles = getLibrary;
+
 export async function getHeaderLibrary(
   tipeData,
   { cedant, search, skip = 0, limit = 50 } = {}
@@ -379,24 +347,13 @@ export async function getHeaderLibrary(
   return apiFetch(`/api/master/header-library?${params}`);
 }
 
-<<<<<<< Updated upstream
-/** Hapus file upload dari riwayat Activity Log. */
-export async function deleteActivityLogFile(jobId) {
-  const res = await fetch(
-    `${BASE_URL}/api/master/library/${jobId}`,
-    { method: "DELETE", headers: sessionHeaders() },
-  );
-  return handleResponse(res);
-}
+export const getActivityLogHeaders = getHeaderLibrary;
 
-/**
- * GET /api/master/export  (browser nav → query param)
- * Downloads as .xlsx
- */
-=======
 export async function deleteLibraryEntry(jobId) {
   return apiFetch(`/api/master/library/${jobId}`, { method: "DELETE" });
 }
+
+export const deleteActivityLogFile = deleteLibraryEntry;
 
 export async function deleteLibraryEntries(jobIds) {
   return apiFetch("/api/master/library", {
@@ -406,13 +363,24 @@ export async function deleteLibraryEntries(jobIds) {
   });
 }
 
->>>>>>> Stashed changes
 export function exportMasterCsv(tipeData, cedant) {
-  const params = new URLSearchParams();
+  const params = new URLSearchParams({ source_results: "true" });
   if (tipeData) params.append("tipe_data", tipeData);
   if (cedant) params.append("cedant", cedant);
   const qs = params.toString();
   window.location.href = `${BASE_URL}/api/master/export${qs ? `?${qs}` : ""}`;
+}
+
+export async function getCorrectionClasses() {
+  return apiFetch("/api/master/correction-classes");
+}
+
+export async function masterCorrection(payload, apply = false) {
+  return apiFetch(`/api/master/data/correction-${apply ? "apply" : "preview"}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
 }
 
 // ─── OSCLN endpoints ──────────────────────────────────────────────────────────
@@ -468,6 +436,5 @@ export async function listCustomMatchingHistory(pov = "", limit = 50) {
 
 export async function getOsCedantMatchingFields(tableName) {
   const params = new URLSearchParams({ result_table: tableName });
-  const res = await fetch(`${BASE_URL}/api/oscln/matching/fields?${params}`, { headers: sessionHeaders() });
-  return handleResponse(res);
+  return apiFetch(`/api/oscln/matching/fields?${params}`);
 }

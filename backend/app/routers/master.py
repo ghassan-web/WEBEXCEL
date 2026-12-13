@@ -7277,7 +7277,7 @@ def delete_activity_log_file(
 
 @router.get("/export", summary="Export Master data sebagai Excel")
 def export_master_excel(
-    session_id: str           = Query(..., alias="session_id"),
+    session_id: str           = Depends(get_session_id),
     tipe_data:  Optional[str] = Query(None),
     cedant:     Optional[str] = Query(None),
     db:         Session       = Depends(get_db),

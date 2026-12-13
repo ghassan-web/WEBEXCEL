@@ -23,6 +23,7 @@ node_modules/
 frontend/dist/
 frontend/.vite/
 example/
+artifacts/
 *.local
 
 # ── Uploads folder (runtime, not source) ───────

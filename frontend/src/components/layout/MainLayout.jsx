@@ -1,5 +1,7 @@
 import { useState, useRef, useEffect, useCallback } from "react";
 import Sidebar, { getPageMeta } from "./Sidebar";
+import { useAuth } from "../../context/AuthContext";
+import { redirectToModule } from "../../utils/moduleNavigation";
 import {
   Bars3Icon,
   XMarkIcon,
@@ -8,6 +10,7 @@ import {
   AdjustmentsHorizontalIcon,
   BookOpenIcon,
   UsersIcon,
+  ArrowRightOnRectangleIcon,
 } from "@heroicons/react/24/outline";
 
 /* PanelLeft & PanelLeftClose icons matching lucide-react in indonesiare-frontend */
@@ -36,11 +39,27 @@ export default function MainLayout({
   isSidebarBlocked = false,
   children,
 }) {
+  const { user, isAdmin, logout } = useAuth();
   const [isLeftCollapsed, setIsLeftCollapsed] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
 
   const menuRef = useRef(null);
+
+  const displayName = user?.fullname || user?.full_name || user?.username || "RU Claims";
+  const displayRole = isAdmin ? "Administrator" : "User";
+  const initials = displayName
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((p) => p[0]?.toUpperCase() || "")
+    .join("") || "RU";
+
+  const handleLogout = useCallback(async () => {
+    setUserMenuOpen(false);
+    await logout();
+    redirectToModule();
+  }, [logout]);
 
   const toggleLeftSidebar = useCallback(() => {
     setIsLeftCollapsed((prev) => !prev);
@@ -207,14 +226,14 @@ export default function MainLayout({
                 className="h-9 flex items-center gap-2.5 pl-1.5 pr-2.5 rounded-[var(--radius-control)] border border-[var(--color-line)] bg-[var(--color-surface)] hover:bg-[var(--color-surface-sunken)] transition-colors cursor-pointer"
               >
                 <div className="w-7 h-7 rounded-full bg-[#17365D]/10 text-[#17365D] border border-[#17365D]/20 flex items-center justify-center font-bold text-xs shrink-0">
-                  RU
+                  {initials}
                 </div>
                 <div className="text-left hidden sm:block max-w-[140px]">
                   <span className="text-xs font-semibold text-[var(--color-ink)] block leading-tight truncate">
-                    RU Claims
+                    {displayName}
                   </span>
-                  <span className="text-[10.5px] text-[var(--color-ink-muted)] font-normal capitalize block leading-tight truncate">
-                    Operator
+                  <span className="text-[10.5px] text-[var(--color-ink-muted)] font-normal block leading-tight truncate">
+                    {displayRole}
                   </span>
                 </div>
                 <ChevronDownIcon
@@ -225,13 +244,13 @@ export default function MainLayout({
               </button>
 
               {userMenuOpen && (
-                <div className="absolute right-0 mt-2 w-56 bg-[var(--color-surface)] rounded-[var(--radius-surface)] border border-[var(--color-line)] shadow-[var(--shadow-overlay)] py-1.5 z-50 font-sans">
+                <div className="absolute right-0 mt-2 w-60 bg-[var(--color-surface)] rounded-[var(--radius-surface)] border border-[var(--color-line)] shadow-[var(--shadow-overlay)] py-1.5 z-50 font-sans">
                   <div className="px-4 py-2.5 border-b border-[var(--color-line)]">
                     <span className="text-xs font-semibold text-[var(--color-ink)] block truncate">
-                      RU Claims Workspace
+                      {displayName}
                     </span>
                     <span className="text-[11px] text-[var(--color-ink-muted)] block truncate mt-0.5">
-                      OS Claims Hub® · Indonesia Re
+                      {user?.email || "OS Claims Hub® · Indonesia Re"}
                     </span>
                   </div>
 
@@ -253,14 +272,16 @@ export default function MainLayout({
                     <span>Activity Log</span>
                   </button>
 
-                  <button
-                    type="button"
-                    onClick={() => handleNavigate("users")}
-                    className="w-full flex items-center gap-2.5 px-4 py-2 text-xs text-[var(--color-ink-body)] hover:text-[var(--color-ink)] hover:bg-[var(--color-surface-sunken)] transition-colors text-left cursor-pointer"
-                  >
-                    <UsersIcon className="w-4 h-4 text-[var(--color-ink-muted)]" />
-                    <span>User Management</span>
-                  </button>
+                  {isAdmin && (
+                    <button
+                      type="button"
+                      onClick={() => handleNavigate("users")}
+                      className="w-full flex items-center gap-2.5 px-4 py-2 text-xs text-[var(--color-ink-body)] hover:text-[var(--color-ink)] hover:bg-[var(--color-surface-sunken)] transition-colors text-left cursor-pointer"
+                    >
+                      <UsersIcon className="w-4 h-4 text-[var(--color-ink-muted)]" />
+                      <span>User Management</span>
+                    </button>
+                  )}
 
                   <button
                     type="button"
@@ -269,6 +290,17 @@ export default function MainLayout({
                   >
                     <QuestionMarkCircleIcon className="w-4 h-4 text-[var(--color-ink-muted)]" />
                     <span>User Guide &amp; Help</span>
+                  </button>
+
+                  <div className="my-1 border-t border-[var(--color-line)]" />
+
+                  <button
+                    type="button"
+                    onClick={handleLogout}
+                    className="w-full flex items-center gap-2.5 px-4 py-2 text-xs font-medium text-[var(--color-danger)] hover:bg-[var(--color-danger-soft)] transition-colors text-left cursor-pointer"
+                  >
+                    <ArrowRightOnRectangleIcon className="w-4 h-4" />
+                    <span>Sign Out</span>
                   </button>
                 </div>
               )}

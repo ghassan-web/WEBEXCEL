@@ -1,4 +1,4 @@
-import { useState, useCallback, useMemo } from "react";
+import { useState, useCallback, useEffect, useMemo } from "react";
 import {
   UsersIcon,
   ShieldCheckIcon,
@@ -8,7 +8,7 @@ import {
   CheckCircleIcon,
   MagnifyingGlassIcon,
   XMarkIcon,
-  InformationCircleIcon,
+  PencilSquareIcon,
 } from "@heroicons/react/24/outline";
 import {
   PageHeader,
@@ -27,58 +27,31 @@ import {
   TableCell,
   EmptyState,
 } from "../components/ui";
+import { useAuth } from "../context/AuthContext";
+import { listUsers, registerUser, updateUser } from "../services/api";
 
-const INITIAL_USERS = [
-  {
-    id: 1,
-    username: "ru.admin",
-    full_name: "RU Claims Administrator",
-    email: "admin.ruclaims@indonesiare.co.id",
-    role: "admin",
-    is_active: true,
-    created_at: "2026-01-12T08:30:00+07:00",
-    last_login_at: "2026-11-19T09:15:00+07:00",
-    is_current: true,
-  },
-  {
-    id: 2,
-    username: "os.operator1",
-    full_name: "Claims Reconciliation Operator",
-    email: "operator.os1@indonesiare.co.id",
-    role: "operator",
-    is_active: true,
-    created_at: "2026-02-04T10:00:00+07:00",
-    last_login_at: "2026-11-18T16:40:00+07:00",
-  },
-  {
-    id: 3,
-    username: "os.operator2",
-    full_name: "Bordereau Ingestion Specialist",
-    email: "operator.os2@indonesiare.co.id",
-    role: "operator",
-    is_active: true,
-    created_at: "2026-03-19T14:20:00+07:00",
-    last_login_at: "2026-11-15T11:05:00+07:00",
-  },
-  {
-    id: 4,
-    username: "claims.viewer",
-    full_name: "Technical Audit Reviewer",
-    email: "auditor.claims@indonesiare.co.id",
-    role: "viewer",
-    is_active: false,
-    created_at: "2026-05-08T09:45:00+07:00",
-    last_login_at: null,
-  },
-];
-
-const INITIAL_FORM = {
+const INITIAL_CREATE_FORM = {
   username: "",
   email: "",
   full_name: "",
   password: "",
-  role: "operator",
+  role: "USER",
 };
+
+const INITIAL_EDIT_FORM = {
+  id: null,
+  username: "",
+  full_name: "",
+  email: "",
+  role: "USER",
+  is_active: true,
+  password: "",
+};
+
+function normalizeRole(role) {
+  const r = String(role || "USER").toUpperCase();
+  return r === "ADMIN" || r === "ADMINISTRATOR" ? "ADMIN" : "USER";
+}
 
 function formatDate(isoStr) {
   if (!isoStr) return { date: "-", time: "" };
@@ -102,61 +75,121 @@ function formatDate(isoStr) {
 }
 
 export default function UserManagementPage() {
-  const [users, setUsers] = useState(INITIAL_USERS);
-  const [loading, setLoading] = useState(false);
-  const [modalOpen, setModalOpen] = useState(false);
+  const { user: currentUser } = useAuth();
+
+  const [users, setUsers] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [pageError, setPageError] = useState("");
+  const [busyUserId, setBusyUserId] = useState(null);
+
   const [searchQuery, setSearchQuery] = useState("");
   const [roleFilter, setRoleFilter] = useState("ALL");
 
-  const [formData, setFormData] = useState(INITIAL_FORM);
+  // Create modal state
+  const [createModalOpen, setCreateModalOpen] = useState(false);
+  const [formData, setFormData] = useState(INITIAL_CREATE_FORM);
   const [formLoading, setFormLoading] = useState(false);
   const [formError, setFormError] = useState("");
   const [formSuccess, setFormSuccess] = useState("");
 
-  const handleCloseModal = useCallback(() => {
-    setModalOpen(false);
-    setFormError("");
-    setFormSuccess("");
-    setFormData(INITIAL_FORM);
-  }, []);
+  // Edit modal state
+  const [editModalOpen, setEditModalOpen] = useState(false);
+  const [editData, setEditData] = useState(INITIAL_EDIT_FORM);
+  const [editLoading, setEditLoading] = useState(false);
+  const [editError, setEditError] = useState("");
+  const [editSuccess, setEditSuccess] = useState("");
 
-  const handleOpenModal = useCallback(() => {
-    setFormError("");
-    setFormSuccess("");
-    setFormData(INITIAL_FORM);
-    setModalOpen(true);
-  }, []);
-
-  const handleRefresh = useCallback(() => {
+  const fetchUsers = useCallback(async () => {
     setLoading(true);
-    setTimeout(() => setLoading(false), 300);
+    setPageError("");
+    try {
+      const data = await listUsers();
+      setUsers(Array.isArray(data) ? data : []);
+    } catch (err) {
+      setPageError(err.message || "Gagal memuat daftar pengguna dari server.");
+    } finally {
+      setLoading(false);
+    }
   }, []);
 
-  const handleToggleStatus = useCallback((targetUser) => {
-    if (targetUser.is_current) return;
-    setUsers((prev) =>
-      prev.map((u) =>
-        u.id === targetUser.id ? { ...u, is_active: !u.is_active } : u
-      )
-    );
+  useEffect(() => {
+    fetchUsers();
+  }, [fetchUsers]);
+
+  const handleCloseCreateModal = useCallback(() => {
+    setCreateModalOpen(false);
+    setFormError("");
+    setFormSuccess("");
+    setFormData(INITIAL_CREATE_FORM);
   }, []);
 
-  const handleCreateUser = (e) => {
+  const handleOpenCreateModal = useCallback(() => {
+    setFormError("");
+    setFormSuccess("");
+    setFormData(INITIAL_CREATE_FORM);
+    setCreateModalOpen(true);
+  }, []);
+
+  const handleOpenEditModal = useCallback((targetUser) => {
+    setEditError("");
+    setEditSuccess("");
+    setEditData({
+      id: targetUser.id,
+      username: targetUser.username || "",
+      full_name: targetUser.full_name || targetUser.fullname || "",
+      email: targetUser.email || "",
+      role: normalizeRole(targetUser.role || targetUser.role_code),
+      is_active: Boolean(targetUser.is_active),
+      password: "",
+    });
+    setEditModalOpen(true);
+  }, []);
+
+  const handleCloseEditModal = useCallback(() => {
+    setEditModalOpen(false);
+    setEditError("");
+    setEditSuccess("");
+    setEditData(INITIAL_EDIT_FORM);
+  }, []);
+
+  const handleToggleStatus = useCallback(
+    async (targetUser) => {
+      if (targetUser.id === currentUser?.id) return;
+      setBusyUserId(targetUser.id);
+      setPageError("");
+      try {
+        const nextStatus = !targetUser.is_active;
+        await updateUser(targetUser.id, { is_active: nextStatus });
+        setUsers((prev) =>
+          prev.map((u) =>
+            u.id === targetUser.id ? { ...u, is_active: nextStatus } : u
+          )
+        );
+      } catch (err) {
+        setPageError(err.message || "Gagal memperbarui status pengguna.");
+      } finally {
+        setBusyUserId(null);
+      }
+    },
+    [currentUser?.id]
+  );
+
+  const handleCreateUser = async (e) => {
     e.preventDefault();
     const trimmedName = formData.full_name.trim();
-    const trimmedUser = formData.username.trim().toLowerCase();
+    const trimmedUser = formData.username.trim();
     const trimmedEmail = formData.email.trim();
 
     if (!trimmedName || !trimmedUser || !trimmedEmail || !formData.password.trim()) {
       setFormError("Semua field wajib diisi.");
       return;
     }
-    if (formData.password.length < 6) {
-      setFormError("Password awal minimal 6 karakter.");
+    if (trimmedUser.length < 3) {
+      setFormError("Username minimal 3 karakter.");
       return;
     }
-    if (users.some((u) => u.username.toLowerCase() === trimmedUser)) {
-      setFormError(`Username "@${trimmedUser}" sudah terdaftar.`);
+    if (formData.password.length < 6) {
+      setFormError("Password awal minimal 6 karakter.");
       return;
     }
 
@@ -164,32 +197,88 @@ export default function UserManagementPage() {
     setFormError("");
     setFormSuccess("");
 
-    setTimeout(() => {
-      const nextId = users.reduce((max, u) => Math.max(max, u.id), 0) + 1;
-      const newUser = {
-        id: nextId,
+    try {
+      const res = await registerUser({
         username: trimmedUser,
+        email: trimmedEmail,
+        full_name: trimmedName,
+        password: formData.password,
+        role: normalizeRole(formData.role),
+      });
+      setFormSuccess(
+        res?.message || `Akun "@${trimmedUser}" berhasil didaftarkan.`
+      );
+      await fetchUsers();
+      setTimeout(() => {
+        handleCloseCreateModal();
+      }, 700);
+    } catch (err) {
+      setFormError(err.message || "Gagal mendaftarkan pengguna baru.");
+    } finally {
+      setFormLoading(false);
+    }
+  };
+
+  const handleUpdateUser = async (e) => {
+    e.preventDefault();
+    if (!editData.id) return;
+
+    const trimmedName = editData.full_name.trim();
+    const trimmedEmail = editData.email.trim();
+    if (!trimmedName || !trimmedEmail) {
+      setEditError("Nama lengkap dan email wajib diisi.");
+      return;
+    }
+    if (editData.password && editData.password.length < 6) {
+      setEditError("Password baru minimal 6 karakter.");
+      return;
+    }
+
+    setEditLoading(true);
+    setEditError("");
+    setEditSuccess("");
+
+    try {
+      const payload = {
         full_name: trimmedName,
         email: trimmedEmail,
-        role: formData.role,
-        is_active: true,
-        created_at: new Date().toISOString(),
-        last_login_at: null,
+        role: normalizeRole(editData.role),
       };
-      setUsers((prev) => [newUser, ...prev]);
-      setFormLoading(false);
-      setFormSuccess(`Akun "@${trimmedUser}" berhasil ditambahkan ke daftar workspace.`);
+      if (editData.id !== currentUser?.id) {
+        payload.is_active = Boolean(editData.is_active);
+      }
+      if (editData.password) {
+        payload.password = editData.password;
+      }
+
+      const res = await updateUser(editData.id, payload);
+      setEditSuccess(res?.message || "Data pengguna berhasil diperbarui.");
+      await fetchUsers();
       setTimeout(() => {
-        handleCloseModal();
-      }, 900);
-    }, 250);
+        handleCloseEditModal();
+      }, 700);
+    } catch (err) {
+      setEditError(err.message || "Gagal memperbarui data pengguna.");
+    } finally {
+      setEditLoading(false);
+    }
   };
 
   const totalUsers = users.length;
-  const activeUsers = useMemo(() => users.filter((u) => u.is_active).length, [users]);
-  const adminUsers = useMemo(() => users.filter((u) => u.role === "admin").length, [users]);
-  const operatorUsers = useMemo(
-    () => users.filter((u) => u.role === "operator" || u.role === "viewer").length,
+  const activeUsers = useMemo(
+    () => users.filter((u) => u.is_active).length,
+    [users]
+  );
+  const adminUsers = useMemo(
+    () =>
+      users.filter((u) => normalizeRole(u.role || u.role_code) === "ADMIN")
+        .length,
+    [users]
+  );
+  const standardUsers = useMemo(
+    () =>
+      users.filter((u) => normalizeRole(u.role || u.role_code) === "USER")
+        .length,
     [users]
   );
   const activeRate = totalUsers > 0 ? (activeUsers / totalUsers) * 100 : 100;
@@ -197,10 +286,12 @@ export default function UserManagementPage() {
   const filteredUsers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return users.filter((u) => {
-      const matchesRole = roleFilter === "ALL" || u.role === roleFilter;
+      const role = normalizeRole(u.role || u.role_code);
+      const matchesRole = roleFilter === "ALL" || role === roleFilter;
       const matchesSearch =
         q === "" ||
         u.full_name?.toLowerCase().includes(q) ||
+        u.fullname?.toLowerCase().includes(q) ||
         u.username?.toLowerCase().includes(q) ||
         u.email?.toLowerCase().includes(q);
       return matchesRole && matchesSearch;
@@ -212,14 +303,14 @@ export default function UserManagementPage() {
       {/* Header & Actions */}
       <PageHeader
         title="User Management"
-        description="Kelola akun pengguna portal RU Claims, peran otorisasi (RBAC), dan status akses tim."
+        description="Kelola akun pengguna portal OS Claims, peran otorisasi (RBAC), dan status akses tim."
         actions={
           <div className="flex items-center gap-2.5 shrink-0">
             <Button
               variant="secondary"
               size="sm"
               icon={ArrowPathIcon}
-              onClick={handleRefresh}
+              onClick={fetchUsers}
               loading={loading}
               title="Refresh daftar pengguna"
             >
@@ -229,7 +320,7 @@ export default function UserManagementPage() {
               variant="primary"
               size="sm"
               icon={UserPlusIcon}
-              onClick={handleOpenModal}
+              onClick={handleOpenCreateModal}
             >
               Add User
             </Button>
@@ -237,21 +328,33 @@ export default function UserManagementPage() {
         }
       />
 
-      {/* UI Preview Mode Banner */}
-      <div className="bg-[var(--color-brand-soft)] border border-[var(--color-brand-line)] rounded-[var(--radius-surface)] px-4 py-3 flex items-start gap-2.5 text-xs">
-        <InformationCircleIcon className="w-4 h-4 text-[var(--color-brand)] shrink-0 mt-0.5" />
-        <p className="text-[var(--color-ink-body)] leading-relaxed">
-          <strong className="text-[var(--color-brand)]">UI Preview Mode</strong> &mdash;
-          Tampilan manajemen akun dan peran (RBAC) sudah siap digunakan untuk simulasi. Integrasi penuh dengan layanan autentikasi dan database pengguna akan dihubungkan pada tahap pengembangan Auth berikutnya.
-        </p>
-      </div>
+      {/* Page Error Alert */}
+      {pageError && (
+        <div
+          role="alert"
+          className="bg-[var(--color-danger-soft)] border border-[var(--color-danger)]/30 rounded-[var(--radius-surface)] px-4 py-3 flex items-center justify-between gap-3 text-xs text-[var(--color-danger)]"
+        >
+          <div className="flex items-center gap-2">
+            <ExclamationCircleIcon className="w-4 h-4 shrink-0" />
+            <span>{pageError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setPageError("")}
+            className="hover:opacity-75 cursor-pointer"
+            aria-label="Tutup pesan error"
+          >
+            <XMarkIcon className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {/* 4 Metric KPI Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <MetricTile
           label="Total Registered Users"
           value={totalUsers.toLocaleString("id-ID")}
-          hint="Seluruh akun terdaftar lintas peran"
+          hint="Seluruh akun terdaftar di public.users"
           icon={UsersIcon}
           accent="brand"
           loading={loading}
@@ -275,7 +378,7 @@ export default function UserManagementPage() {
           label="Administrators"
           value={adminUsers.toLocaleString("id-ID")}
           unit="Admins"
-          hint="Akses penuh keamanan & konfigurasi"
+          hint="Akses penuh keamanan & manajemen user"
           icon={ShieldCheckIcon}
           accent="premi"
           loading={loading}
@@ -283,9 +386,9 @@ export default function UserManagementPage() {
         />
 
         <MetricTile
-          label="Operators & Viewers"
-          value={operatorUsers.toLocaleString("id-ID")}
-          unit="Members"
+          label="Standard Users"
+          value={standardUsers.toLocaleString("id-ID")}
+          unit="Users"
           hint="Upload Excel, Master Data & OSCLN"
           icon={UsersIcon}
           accent="claim"
@@ -297,7 +400,7 @@ export default function UserManagementPage() {
       {/* Main User Directory Card */}
       <Card
         title="User Directory & Access Control"
-        description="Daftar anggota tim workspace RU Claims, peran keamanan, dan status aktivasi akun"
+        description="Daftar anggota tim workspace OS Claims, peran keamanan, dan status aktivasi akun"
         badge={`${filteredUsers.length} Users`}
         padding="none"
       >
@@ -336,9 +439,8 @@ export default function UserManagementPage() {
                   onChange={(e) => setRoleFilter(e.target.value)}
                   options={[
                     { value: "ALL", label: "All Roles" },
-                    { value: "admin", label: "Administrator" },
-                    { value: "operator", label: "Operator" },
-                    { value: "viewer", label: "Viewer" },
+                    { value: "ADMIN", label: "Administrator" },
+                    { value: "USER", label: "Standard User" },
                   ]}
                   className="h-9 py-1.5 text-[13px] bg-[var(--color-surface-sunken)]"
                 />
@@ -373,12 +475,19 @@ export default function UserManagementPage() {
               <TableHead align="center">Status</TableHead>
               <TableHead>Registered At</TableHead>
               <TableHead>Last Activity</TableHead>
+              <TableHead align="right">Actions</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
-            {filteredUsers.length === 0 ? (
+            {loading && users.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={7} className="py-10">
+                <TableCell colSpan={8} className="py-12 text-center text-xs text-[var(--color-ink-muted)]">
+                  Memuat daftar pengguna...
+                </TableCell>
+              </TableRow>
+            ) : filteredUsers.length === 0 ? (
+              <TableRow>
+                <TableCell colSpan={8} className="py-10">
                   <EmptyState
                     title="Tidak ada pengguna ditemukan"
                     description={
@@ -391,7 +500,7 @@ export default function UserManagementPage() {
                         variant="primary"
                         size="sm"
                         icon={UserPlusIcon}
-                        onClick={handleOpenModal}
+                        onClick={handleOpenCreateModal}
                       >
                         Add New User
                       </Button>
@@ -401,9 +510,13 @@ export default function UserManagementPage() {
               </TableRow>
             ) : (
               filteredUsers.map((u) => {
-                const isAdmin = u.role === "admin";
+                const role = normalizeRole(u.role || u.role_code);
+                const isAdmin = role === "ADMIN";
+                const isCurrent = u.id === currentUser?.id;
+                const displayName = u.full_name || u.fullname || u.username;
                 const createdTime = formatDate(u.created_at);
                 const lastLoginTime = formatDate(u.last_login_at);
+                const isBusy = busyUserId === u.id;
 
                 return (
                   <TableRow key={u.id}>
@@ -417,16 +530,14 @@ export default function UserManagementPage() {
                               : "bg-[var(--color-brand-soft)] text-[var(--color-brand)] border border-[var(--color-brand-line)]"
                           }`}
                         >
-                          {u.full_name
-                            ? u.full_name.charAt(0).toUpperCase()
-                            : u.username.charAt(0).toUpperCase()}
+                          {displayName.charAt(0).toUpperCase()}
                         </div>
                         <div>
                           <div className="flex items-center gap-2">
                             <span className="font-semibold text-[var(--color-ink)] text-[13px]">
-                              {u.full_name}
+                              {displayName}
                             </span>
-                            {u.is_current && (
+                            {isCurrent && (
                               <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-[var(--color-valid-soft)] text-[var(--color-valid)] border border-[var(--color-valid)]/30">
                                 You
                               </span>
@@ -451,32 +562,26 @@ export default function UserManagementPage() {
 
                     {/* Role */}
                     <TableCell align="center">
-                      <Badge
-                        tone={
-                          isAdmin
-                            ? "brand"
-                            : u.role === "operator"
-                              ? "premi"
-                              : "neutral"
-                        }
-                      >
-                        {u.role ? u.role.toUpperCase() : "OPERATOR"}
-                      </Badge>
+                      <Badge tone={isAdmin ? "brand" : "premi"}>{role}</Badge>
                     </TableCell>
 
                     {/* Interactive Status Pill */}
                     <TableCell align="center">
                       <button
                         type="button"
-                        disabled={Boolean(u.is_current)}
+                        disabled={isCurrent || isBusy}
                         onClick={() => handleToggleStatus(u)}
                         title={
-                          u.is_current
-                            ? "Akun sesi aktif saat ini"
-                            : `Klik untuk mengubah status menjadi ${u.is_active ? "Inactive" : "Active"}`
+                          isCurrent
+                            ? "Akun sesi aktif saat ini tidak dapat dinonaktifkan"
+                            : `Klik untuk mengubah status menjadi ${
+                                u.is_active ? "Inactive" : "Active"
+                              }`
                         }
                         className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold transition-opacity ${
-                          u.is_current ? "cursor-default" : "cursor-pointer hover:opacity-80"
+                          isCurrent || isBusy
+                            ? "cursor-default opacity-75"
+                            : "cursor-pointer hover:opacity-80"
                         } ${
                           u.is_active
                             ? "bg-[var(--color-valid-soft)] text-[var(--color-valid)] border border-[var(--color-valid)]/30"
@@ -485,10 +590,12 @@ export default function UserManagementPage() {
                       >
                         <span
                           className={`w-1.5 h-1.5 rounded-full ${
-                            u.is_active ? "bg-[var(--color-valid)]" : "bg-[var(--color-ink-muted)]"
+                            u.is_active
+                              ? "bg-[var(--color-valid)]"
+                              : "bg-[var(--color-ink-muted)]"
                           }`}
                         />
-                        {u.is_active ? "Active" : "Inactive"}
+                        {isBusy ? "Updating..." : u.is_active ? "Active" : "Inactive"}
                       </button>
                     </TableCell>
 
@@ -519,6 +626,19 @@ export default function UserManagementPage() {
                         </span>
                       )}
                     </TableCell>
+
+                    {/* Actions */}
+                    <TableCell align="right" className="whitespace-nowrap">
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        icon={PencilSquareIcon}
+                        onClick={() => handleOpenEditModal(u)}
+                        title={`Edit akun ${u.username}`}
+                      >
+                        Edit
+                      </Button>
+                    </TableCell>
                   </TableRow>
                 );
               })
@@ -529,8 +649,8 @@ export default function UserManagementPage() {
 
       {/* Add User Modal */}
       <Modal
-        open={modalOpen}
-        onClose={handleCloseModal}
+        open={createModalOpen}
+        onClose={handleCloseCreateModal}
         title="Add New User Account"
         description="Daftarkan anggota tim baru dengan hak akses berbasis peran (RBAC) ke workspace."
         size="md"
@@ -538,7 +658,7 @@ export default function UserManagementPage() {
           <div className="flex items-center justify-end gap-2.5 w-full">
             <Button
               variant="secondary"
-              onClick={handleCloseModal}
+              onClick={handleCloseCreateModal}
               disabled={formLoading}
             >
               Cancel
@@ -605,9 +725,8 @@ export default function UserManagementPage() {
                 setFormData((prev) => ({ ...prev, role: e.target.value }))
               }
               options={[
-                { value: "operator", label: "Operator (Upload & Reconcile)" },
-                { value: "admin", label: "Administrator (Full Access)" },
-                { value: "viewer", label: "Viewer (Read Only)" },
+                { value: "USER", label: "User (Upload & Reconcile)" },
+                { value: "ADMIN", label: "Administrator (Full Access)" },
               ]}
             />
           </div>
@@ -635,6 +754,118 @@ export default function UserManagementPage() {
               setFormData((prev) => ({ ...prev, password: e.target.value }))
             }
             required
+            autoComplete="new-password"
+          />
+        </form>
+      </Modal>
+
+      {/* Edit User Modal */}
+      <Modal
+        open={editModalOpen}
+        onClose={handleCloseEditModal}
+        title={`Edit User — @${editData.username}`}
+        description="Perbarui profil, peran RBAC, status aktif, atau reset password pengguna."
+        size="md"
+        actions={
+          <div className="flex items-center justify-end gap-2.5 w-full">
+            <Button
+              variant="secondary"
+              onClick={handleCloseEditModal}
+              disabled={editLoading}
+            >
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              onClick={handleUpdateUser}
+              loading={editLoading}
+              icon={PencilSquareIcon}
+            >
+              Save Changes
+            </Button>
+          </div>
+        }
+      >
+        <form onSubmit={handleUpdateUser} className="space-y-4 text-[13px]">
+          {editError && (
+            <div
+              role="alert"
+              className="p-3 bg-[var(--color-danger-soft)] border border-[var(--color-danger)]/30 rounded-[var(--radius-control)] text-[var(--color-danger)] flex items-center gap-2 text-xs"
+            >
+              <ExclamationCircleIcon className="w-4 h-4 shrink-0" />
+              <span>{editError}</span>
+            </div>
+          )}
+
+          {editSuccess && (
+            <div className="p-3 bg-[var(--color-valid-soft)] border border-[var(--color-valid)]/30 rounded-[var(--radius-control)] text-[var(--color-valid)] flex items-center gap-2 text-xs">
+              <CheckCircleIcon className="w-4 h-4 shrink-0" />
+              <span>{editSuccess}</span>
+            </div>
+          )}
+
+          <Input
+            id="edit_full_name"
+            label="Full Name"
+            value={editData.full_name}
+            onChange={(e) =>
+              setEditData((prev) => ({ ...prev, full_name: e.target.value }))
+            }
+            required
+          />
+
+          <Input
+            id="edit_email"
+            type="email"
+            label="Corporate Email Address"
+            value={editData.email}
+            onChange={(e) =>
+              setEditData((prev) => ({ ...prev, email: e.target.value }))
+            }
+            required
+          />
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <Select
+              id="edit_role"
+              label="Authorization Role"
+              value={editData.role}
+              onChange={(e) =>
+                setEditData((prev) => ({ ...prev, role: e.target.value }))
+              }
+              options={[
+                { value: "USER", label: "User (Upload & Reconcile)" },
+                { value: "ADMIN", label: "Administrator (Full Access)" },
+              ]}
+            />
+
+            <Select
+              id="edit_status"
+              label="Account Status"
+              value={editData.is_active ? "ACTIVE" : "INACTIVE"}
+              disabled={editData.id === currentUser?.id}
+              onChange={(e) =>
+                setEditData((prev) => ({
+                  ...prev,
+                  is_active: e.target.value === "ACTIVE",
+                }))
+              }
+              options={[
+                { value: "ACTIVE", label: "Active" },
+                { value: "INACTIVE", label: "Inactive" },
+              ]}
+            />
+          </div>
+
+          <Input
+            id="edit_password"
+            type="password"
+            label="Reset Password (Opsional)"
+            placeholder="Kosongkan jika tidak ingin mengubah password"
+            value={editData.password}
+            onChange={(e) =>
+              setEditData((prev) => ({ ...prev, password: e.target.value }))
+            }
             autoComplete="new-password"
           />
         </form>

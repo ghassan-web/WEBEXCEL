@@ -1,5 +1,7 @@
 import { useState } from "react";
 import indoreWhiteLogo from "../../assets/indore-white.png";
+import { useAuth } from "../../context/AuthContext";
+import { moduleUrl } from "../../utils/moduleNavigation";
 import {
   HomeIcon,
   ArrowUpTrayIcon,
@@ -11,8 +13,6 @@ import {
   QuestionMarkCircleIcon,
   ChevronDownIcon,
 } from "@heroicons/react/24/outline";
-
-const moduleUrl = import.meta.env.VITE_MODULE_URL?.trim() || "";
 
 const footerButtonBaseClass =
   "w-full flex items-center justify-center gap-2 px-3 py-2 rounded-[var(--radius-control)] border transition-all duration-150 cursor-pointer text-[14px] leading-[20px] font-medium";
@@ -135,6 +135,7 @@ export default function Sidebar({
   isBlocked = false,
   isMobileDrawer = false,
 }) {
+  const { isAdmin } = useAuth();
   const [openDropdown, setOpenDropdown] = useState("");
   const effectiveCollapsed = isMobileDrawer ? false : collapsed;
 
@@ -189,7 +190,9 @@ export default function Sidebar({
             )}
 
             <nav className="space-y-0.5">
-              {group.items.map((item) => {
+              {group.items
+                .filter((item) => item.key !== "users" || isAdmin)
+                .map((item) => {
                 const IconComp = item.icon;
                 const hasSubItems = item.subItems && item.subItems.length > 0;
 

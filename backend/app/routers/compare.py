@@ -211,7 +211,7 @@ def get_results(
 @router.get("/jobs/{job_id}/download", summary="Download laporan Excel hasil komparasi")
 def download_report(
     job_id:     int,
-    session_id: str     = Query(..., alias="session_id"),   # sent as query param for nav downloads
+    session_id: str     = Depends(get_session_id),
     db:         Session = Depends(get_db),
 ):
     """

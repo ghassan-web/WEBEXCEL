@@ -71,7 +71,8 @@ class MasterOsInfopack(Base):
 
 class UploadJob(Base):
     """Log setiap file yang diupload ke Master."""
-    __tablename__ = "upload_jobs"
+    __tablename__ = "osc_upload_jobs"
+    __table_args__ = {"schema": "public"}
 
     id              = Column(Integer, primary_key=True, autoincrement=True)
     session_id      = Column(String(36),  nullable=True,  index=True)
@@ -96,7 +97,8 @@ class UploadJob(Base):
 
 class ComparisonJob(Base):
     """Metadata untuk setiap job komparasi dua file."""
-    __tablename__ = "comparison_jobs"
+    __tablename__ = "osc_comparison_jobs"
+    __table_args__ = {"schema": "public"}
 
     id              = Column(Integer, primary_key=True, autoincrement=True)
     session_id      = Column(String(36),  nullable=True, index=True)
@@ -121,7 +123,8 @@ class ComparisonJob(Base):
 
 class ComparisonResult(Base):
     """Hasil diff per baris untuk satu job komparasi."""
-    __tablename__ = "comparison_results"
+    __tablename__ = "osc_comparison_results"
+    __table_args__ = {"schema": "public"}
 
     id                = Column(Integer, primary_key=True, autoincrement=True)
     job_id            = Column(Integer, nullable=False, index=True)
@@ -139,7 +142,8 @@ class ComparisonResult(Base):
 
 class OsclnSnapshot(Base):
     """Metadata snapshot CSV OSCLN yang diimport."""
-    __tablename__ = "oscln_snapshots"
+    __tablename__ = "osc_oscln_snapshots"
+    __table_args__ = {"schema": "public"}
 
     id              = Column(Integer, primary_key=True, autoincrement=True)
     session_id      = Column(String(36),  nullable=True, index=True)
@@ -154,7 +158,8 @@ class OsclnSnapshot(Base):
 
 class OsclnRow(Base):
     """Baris data dari satu OsclnSnapshot."""
-    __tablename__ = "oscln_rows"
+    __tablename__ = "osc_oscln_rows"
+    __table_args__ = {"schema": "public"}
 
     id                = Column(Integer, primary_key=True, autoincrement=True)
     snapshot_id       = Column(Integer, nullable=False, index=True)

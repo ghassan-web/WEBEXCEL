@@ -743,7 +743,7 @@ def _execute_custom_matching(
         if c_col not in ext_col_names:
             raise HTTPException(
                 status_code=422,
-                detail=f"Kolom Cedant '{c_col}' tidak ditemukan di hasil_rekonsiliasi.{result_table}.",
+                detail=f"Kolom Cedant '{c_col}' tidak ditemukan di {RESULT_SCHEMA}.{result_table}.",
             )
         match_pairs.append({"master_col": m_col, "cedant_col": c_col})
 
@@ -757,7 +757,7 @@ def _execute_custom_matching(
     if cedant_out_col and cedant_out_col not in ext_col_names:
         raise HTTPException(
             status_code=422,
-            detail=f"Kolom Cedant Outstanding '{cedant_out_col}' tidak ditemukan di hasil_rekonsiliasi.{result_table}.",
+            detail=f"Kolom Cedant Outstanding '{cedant_out_col}' tidak ditemukan di {RESULT_SCHEMA}.{result_table}.",
         )
 
     aggregate_internal = bool(payload.get("aggregate_internal", True))

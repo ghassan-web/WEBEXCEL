@@ -52,6 +52,7 @@ export default function MasterPage() {
   const [activeTab, setActiveTab] = useState("os"); // 'os' | 'infopack'
   const [selectedCedant, setSelectedCedant] = useState("");
   const [mappingProfiles, setMappingProfiles] = useState([]);
+  const [masterCedants, setMasterCedants] = useState([]);
   const [cedantOptionsError, setCedantOptionsError] = useState(null);
   const [cedantDropdownOpen, setCedantDropdownOpen] = useState(false);
   const [cedantSearch, setCedantSearch] = useState("");
@@ -97,9 +98,18 @@ export default function MasterPage() {
 
   useEffect(() => {
     let cancelled = false;
+    setCedantOptionsError(null);
     getColumnMappings()
       .then((res) => {
-        if (!cancelled) setMappingProfiles(res.profiles || []);
+        if (cancelled) return;
+        if (res?.db_connected === false) {
+          setMappingProfiles([]);
+          setMasterCedants([]);
+          setCedantOptionsError(res.db_error || "Koneksi mapping database gagal.");
+          return;
+        }
+        setMappingProfiles(Array.isArray(res?.profiles) ? res.profiles : []);
+        setMasterCedants(Array.isArray(res?.cedants) ? res.cedants : []);
       })
       .catch((e) => {
         if (!cancelled) setCedantOptionsError(e.message);
@@ -131,6 +141,15 @@ export default function MasterPage() {
   const scannedHeaders = data?.scanned_headers || [];
   const cedantOptions = useMemo(() => {
     const options = new Map();
+    masterCedants.forEach((cedant) => {
+      const code = String(cedant.cedant_code || "").trim();
+      if (code && !options.has(code)) {
+        options.set(code, {
+          code,
+          name: String(cedant.cedant_name || code).trim(),
+        });
+      }
+    });
     mappingProfiles
       .filter((profile) => profile.tipe_data === tipeData)
       .forEach((profile) => {
@@ -143,7 +162,7 @@ export default function MasterPage() {
         }
       });
     return [...options.values()].sort((a, b) => a.name.localeCompare(b.name));
-  }, [mappingProfiles, tipeData]);
+  }, [masterCedants, mappingProfiles, tipeData]);
   const selectedCedantName = cedantOptions.find(
     (option) => option.code === selectedCedant,
   )?.name;
@@ -456,8 +475,8 @@ export default function MasterPage() {
               {columnView === "core"
                 ? "Core Master Database Records"
                 : selectedCedantName
-                  ? `Scanned Excel Columns — ${selectedCedantName}`
-                  : "Scanned Excel Columns — Pilih Cedant"}
+                  ? `Scanned Excel Columns - ${selectedCedantName}`
+                  : "Scanned Excel Columns - Pilih Cedant"}
             </span>
             <Badge tone="brand">
               {columnView === "all" && !selectedCedant

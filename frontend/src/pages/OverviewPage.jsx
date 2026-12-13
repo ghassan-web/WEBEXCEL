@@ -87,10 +87,22 @@ export default function OverviewPage({ onNavigate }) {
     setLoading(true);
     setError("");
     try {
-      const [comparisonResult, uploadResult] = await Promise.all([
+      const [compSettled, uploadSettled] = await Promise.allSettled([
         listJobs(0, 5),
         listUploadJobs(0, 5),
       ]);
+      const errors = [];
+      const comparisonResult =
+        compSettled.status === "fulfilled"
+          ? compSettled.value
+          : (errors.push(compSettled.reason?.message || "Gagal memuat riwayat komparasi."), { total: 0, jobs: [] });
+      const uploadResult =
+        uploadSettled.status === "fulfilled"
+          ? uploadSettled.value
+          : (errors.push(uploadSettled.reason?.message || "Gagal memuat riwayat upload."), { total: 0, jobs: [] });
+      if (errors.length) {
+        setError(errors.join(" "));
+      }
       const comparisonJobs = (comparisonResult.jobs || []).map((job) => ({
         ...job,
         activity_kind: "comparison",

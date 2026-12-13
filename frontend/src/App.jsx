@@ -9,14 +9,6 @@ import {
   useSearchParams,
 } from "react-router-dom";
 import { MainLayout } from "./components/layout";
-<<<<<<< Updated upstream
-import OverviewPage     from "./pages/OverviewPage";
-import ComparePage      from "./pages/ComparePage";
-import MappingRulesPage from "./pages/MappingRulesPage";
-import MasterPage       from "./pages/MasterPage";
-import OSCLNPage        from "./pages/OSCLNPage";
-import ActivityLogPage    from "./pages/ActivityLogPage";
-=======
 import { AuthProvider, useAuth } from "./context/AuthContext";
 import ProtectedRoute, { AdminRoute } from "./components/common/ProtectedRoute";
 import IndoreLoader       from "./components/common/IndoreLoader";
@@ -26,9 +18,7 @@ import ComparePage        from "./pages/ComparePage";
 import MappingRulesPage   from "./pages/MappingRulesPage";
 import MasterPage         from "./pages/MasterPage";
 import OSCLNPage          from "./pages/OSCLNPage";
-import HistoryPage        from "./pages/HistoryPage";
-import LibraryPage        from "./pages/LibraryPage";
->>>>>>> Stashed changes
+import ActivityLogPage    from "./pages/ActivityLogPage";
 import UserManagementPage from "./pages/UserManagementPage";
 import UserGuidePage      from "./pages/UserGuidePage";
 
@@ -37,49 +27,25 @@ const KEY_TO_PATH = {
   upload: "/upload",
   master: "/master",
   oscln: "/oscln",
-  library: "/library",
-  library_os: "/library",
-  library_infopack: "/library",
+  registry: "/registry",
+  library: "/registry",
+  library_os: "/registry",
+  library_infopack: "/registry",
   mapping: "/mapping",
-  history: "/history",
+  history: "/registry",
   users: "/users",
   guide: "/guide",
 };
 
-<<<<<<< Updated upstream
-  const navigateTo = useCallback((key) => {
-    if (key === "library_os") {
-      setLibTab("os");
-      setPage("registry");
-    } else if (key === "library_infopack") {
-      setLibTab("infopack");
-      setPage("registry");
-    } else {
-      setPage(key);
-    }
-  }, []);
-
-  function renderPage() {
-    switch (page) {
-      case "overview": return <OverviewPage     onNavigate={navigateTo} />;
-      case "upload":   return <ComparePage      onNavigate={navigateTo} />;
-      case "mapping":  return <MappingRulesPage />;
-      case "master":   return <MasterPage />;
-      case "oscln":    return <OSCLNPage />;
-      case "registry": return <ActivityLogPage initialTab={libTab} />;
-      case "users":    return <UserManagementPage />;
-      case "guide":    return <UserGuidePage    onNavigate={navigateTo} />;
-      default:         return <OverviewPage onNavigate={navigateTo} />;
-    }
-=======
 const PATH_TO_KEY = {
   "/overview": "overview",
   "/upload": "upload",
   "/master": "master",
   "/oscln": "oscln",
-  "/library": "library",
+  "/registry": "registry",
+  "/library": "registry",
   "/mapping": "mapping",
-  "/history": "history",
+  "/history": "registry",
   "/users": "users",
   "/guide": "guide",
 };
@@ -90,7 +56,6 @@ function RootRoute() {
 
   if (loading) {
     return <IndoreLoader fullScreen message="Memuat workspace..." />;
->>>>>>> Stashed changes
   }
 
   if (searchParams.has("token")) {
@@ -123,9 +88,10 @@ function AuthenticatedShell() {
         <Route path="/upload"   element={<ComparePage  onNavigate={navigateTo} />} />
         <Route path="/master"   element={<MasterPage />} />
         <Route path="/oscln"    element={<OSCLNPage />} />
-        <Route path="/library"  element={<LibraryPage initialTab={libTab} />} />
+        <Route path="/registry" element={<ActivityLogPage initialTab={libTab} />} />
+        <Route path="/library"  element={<ActivityLogPage initialTab={libTab} />} />
+        <Route path="/history"  element={<ActivityLogPage initialTab={libTab} />} />
         <Route path="/mapping"  element={<MappingRulesPage />} />
-        <Route path="/history"  element={<HistoryPage />} />
         <Route path="/guide"    element={<UserGuidePage onNavigate={navigateTo} />} />
         <Route
           path="/users"

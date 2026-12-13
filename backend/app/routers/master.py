@@ -1285,6 +1285,7 @@ def get_column_mappings(db: Session = Depends(get_db)):
             {
                 "cedant_code": row["cedant_code"],
                 "cedant_name": row["cedant_name"],
+                "cedant_short_name": row.get("cedant_short_name"),
             }
             for row in cedants
         ],
@@ -3093,7 +3094,7 @@ def _upload_table_context(
 
 def _upload_job_for_context(db: Session, context: dict) -> Optional[UploadJob]:
     """Mencari job kompatibilitas terdekat tanpa menyimpan job ID di WEBOS JSON."""
-    if not _optional_table_exists(db, "upload_jobs"):
+    if not _optional_table_exists(db, "osc_upload_jobs", schema="public"):
         return None
     dataset_type = str(context["dataset_type"]).strip().upper()
     display_type = "Infopack" if dataset_type == "INFOPACK" else "OS Cedant"
@@ -3761,7 +3762,7 @@ def _write_cedant_result_rows(
             status_code=422,
             detail=(
                 f"Kolom mapping {', '.join(sorted(missing_mapped_columns))} belum tersedia "
-                f"di hasil_rekonsiliasi.{table_name}."
+                f"di {RESULT_SCHEMA}.{table_name}."
             ),
         )
 
@@ -3782,13 +3783,13 @@ def _write_cedant_result_rows(
             status_code=422,
             detail=(
                 f"Kolom metadata {', '.join(sorted(missing_metadata))} belum tersedia di "
-                f"hasil_rekonsiliasi.{table_name}."
+                f"{RESULT_SCHEMA}.{table_name}."
             ),
         )
     if "excel_row_number" not in table_columns:
         raise HTTPException(
             status_code=422,
-            detail=f"Kolom excel_row_number belum tersedia di hasil_rekonsiliasi.{table_name}.",
+            detail=f"Kolom excel_row_number belum tersedia di {RESULT_SCHEMA}.{table_name}.",
         )
 
     ordered_value_columns: list[str] = []
@@ -4036,14 +4037,14 @@ def _write_infopack_result_rows(
             status_code=422,
             detail=(
                 f"Kolom mapping {', '.join(sorted(missing_mapped_columns))} belum tersedia "
-                f"di hasil_rekonsiliasi.{table_name}."
+                f"di {RESULT_SCHEMA}.{table_name}."
             ),
         )
 
     already_replaced = db.execute(
         text(
             "SELECT EXISTS ("
-            "SELECT 1 FROM rekonsiliasi.upload_table "
+            f"SELECT 1 FROM {webos_table('upload_table')} "
             "WHERE batch_id = :batch_id AND confirmed_at IS NOT NULL"
             ")"
         ),
@@ -4075,7 +4076,7 @@ def _write_infopack_result_rows(
             status_code=422,
             detail=(
                 f"Kolom metadata {', '.join(sorted(missing_metadata))} belum tersedia "
-                f"di hasil_rekonsiliasi.{table_name}."
+                f"di {RESULT_SCHEMA}.{table_name}."
             ),
         )
 
@@ -4958,7 +4959,7 @@ async def prepare_master_upload(
             detail=f"Kode cedant '{resolved_cedant}' tidak terdaftar pada master cedant.",
         )
     cedant_name = (cedant or cedant_record[0] or resolved_cedant).strip()
-    has_upload_jobs = _optional_table_exists(db, "upload_jobs")
+    has_upload_jobs = _optional_table_exists(db, "osc_upload_jobs", schema="public")
     has_scanned_schemas = (
         dataset_type != "INFOPACK"
         and _optional_table_exists(db, "master_scanned_schemas")
@@ -5944,7 +5945,7 @@ async def upload_to_master(
     is_infopack  = target_table == INFOPACK_TABLE
 
     job = None
-    if _optional_table_exists(db, "upload_jobs"):
+    if _optional_table_exists(db, "osc_upload_jobs", schema="public"):
         job = UploadJob(
             session_id=session_id, bulan=bulan, tahun=tahun, tipe_data=tipe_data,
             primary_key_col=pk_col or "", file_name=file.filename,
@@ -7200,7 +7201,7 @@ def list_upload_jobs(
     db: Session = Depends(get_db), session_id: str = Depends(get_session_id),
 ):
     """Mengambil riwayat job upload milik sesi dengan pagination."""
-    if not _optional_table_exists(db, "upload_jobs"):
+    if not _optional_table_exists(db, "osc_upload_jobs", schema="public"):
         total, entries = _list_batches_as_jobs(
             db, session_id=session_id, skip=skip, limit=limit
         )
@@ -7226,7 +7227,7 @@ def get_activity_log_files(
     db: Session = Depends(get_db), session_id: str = Depends(get_session_id),
 ):
     """Mengambil daftar file upload milik sesi beserta sheet yang masih menunggu review."""
-    if not _optional_table_exists(db, "upload_jobs"):
+    if not _optional_table_exists(db, "osc_upload_jobs", schema="public"):
         total, entries = _list_batches_as_jobs(
             db, session_id=session_id, tipe_data=tipe_data, skip=skip, limit=limit
         )
@@ -7333,7 +7334,7 @@ def delete_activity_log_file(
     db: Session = Depends(get_db), session_id: str = Depends(get_session_id),
 ):
     """Menghapus riwayat file beserta data Master dan arsip terkait."""
-    if not _optional_table_exists(db, "upload_jobs"):
+    if not _optional_table_exists(db, "osc_upload_jobs", schema="public"):
         batch = db.execute(
             text(
                 "SELECT batch_id, cedant_code, dataset_type, file_name, "

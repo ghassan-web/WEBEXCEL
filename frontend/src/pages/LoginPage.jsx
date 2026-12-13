@@ -17,6 +17,7 @@ import {
 } from "@heroicons/react/24/outline";
 import indoreLogo from "../assets/indore.png";
 import indoreLogoWhite from "../assets/indore-white.png";
+import indoreBuilding from "../assets/Building.jpg";
 import { Button } from "../components/ui";
 import IndoreLoader from "../components/common/IndoreLoader";
 import { redirectToModule } from "../utils/moduleNavigation";
@@ -57,27 +58,26 @@ function MicrosoftIcon({ className = "w-4 h-4 sm:w-4.5 sm:h-4.5" }) {
 }
 
 const HIGHLIGHTS = [
-  "Upload Excel OS Claim Cedant & InfoPack (termasuk file ber-password)",
-  "Auto-detect & versioning Mapping Rules lintas cedant dan sheet",
-  "Konsolidasi Master Data & tabel hasil terpisah per cedant",
-  "Customize Matching langsung terhadap fsi_db (clickhouse.oscln) & 5 POV",
+  "Cedant OS Claim & InfoPack in one workspace",
+  "Standardized column mapping across cedants",
+  "Direct reconciliation with internal OSCLN",
 ];
 
 const PIPELINE = [
   {
     icon: DocumentArrowUpIcon,
-    label: "Ingest",
-    desc: "OS Claim & InfoPack bordereau",
+    label: "Upload",
+    desc: "Cedant claim files",
   },
   {
     icon: AdjustmentsHorizontalIcon,
-    label: "Map & Master",
-    desc: "Auto-detect header & konsolidasi",
+    label: "Map",
+    desc: "Standardize columns",
   },
   {
     icon: ArrowsRightLeftIcon,
-    label: "Reconcile",
-    desc: "Matching terhadap OSCLN internal",
+    label: "Match",
+    desc: "Internal OSCLN data",
   },
 ];
 
@@ -259,13 +259,10 @@ export default function LoginPage() {
     <div className="h-screen h-[100dvh] w-full flex bg-gradient-to-b from-[#FAFBFD] via-[#F3F6FA] to-[#E9EFF6] font-sans text-[var(--color-ink)] select-none overflow-hidden">
       {/* LEFT — BRAND PANEL (48% di lg, 50% di xl, sama persis dengan example-frontend) */}
       <div className="hidden lg:block relative lg:w-[48%] xl:w-[50%] h-full overflow-hidden shrink-0 bg-[#18223f]">
-        {/* Foto gedung dari public/indonesia-re-building.jpg */}
+        {/* Foto gedung dari assets/Building.jpg */}
         <img
-          src="/indonesia-re-building.jpg"
+          src={indoreBuilding}
           alt="Indonesia Re Building"
-          onError={(e) => {
-            e.currentTarget.style.display = "none";
-          }}
           className="absolute inset-0 w-full h-full object-cover"
         />
 
@@ -282,7 +279,7 @@ export default function LoginPage() {
             />
 
             <span className="text-xs text-white/65 tracking-wide">
-              RU Claims &mdash; OS Claims Hub
+              OS Claims Hub
             </span>
           </div>
 
@@ -296,11 +293,11 @@ export default function LoginPage() {
             </div>
 
             <h2 className="text-2xl xl:text-3xl font-semibold text-white leading-tight tracking-tight max-w-md">
-              From raw OS claim files to reconciled data
+              OS Claims Reconciliation
             </h2>
 
             <p className="text-xs xl:text-sm text-white/70 leading-relaxed mt-2 max-w-md">
-              Consolidate cedant OS Claim &amp; InfoPack reports, standardize headers, and reconcile directly against internal OSCLN.
+              Upload, standardize, and reconcile cedant claim reports in one workspace.
             </p>
 
             {/* Checklist */}
@@ -369,7 +366,7 @@ export default function LoginPage() {
             </h1>
 
             <p className="text-xs text-[var(--color-muted)] mt-0.5">
-              OS Claims Reconciliation &amp; Master Data Platform
+              OS Claims Platform
             </p>
           </div>
 

@@ -228,7 +228,7 @@ export default function MappingRulesPage() {
   return (
     <div className="mx-auto w-full max-w-[1600px] px-4 sm:px-6 py-6 space-y-5 font-sans text-[var(--color-ink)] saas-page-enter">
       <PageHeader
-        title={`Mapping Rules — ${datasetType}`}
+        title={`Mapping Rules - ${datasetType}`}
         description="Lihat riwayat versi dan tambahkan aturan pemetaan kolom Excel per cedant & dataset. Mapping berlaku untuk semua sheet dengan header yang cocok."
         actions={
           <Button

@@ -143,6 +143,7 @@ export default function OSCLNPage() {
   /* ── Saved History (for Summary & 4 POV tabs) ── */
   const [historyItems, setHistoryItems] = useState([]);
   const [loadingHistory, setLoadingHistory] = useState(false);
+  const [historyError, setHistoryError] = useState("");
   const [selectedHistoryJob, setSelectedHistoryJob] = useState(null);
   const [historyJobRows, setHistoryJobRows] = useState(null);
   const [loadingJobRows, setLoadingJobRows] = useState(false);
@@ -163,11 +164,13 @@ export default function OSCLNPage() {
 
   const loadHistory = useCallback(async () => {
     setLoadingHistory(true);
+    setHistoryError("");
     try {
       const res = await listCustomMatchingHistory("", 100);
       setHistoryItems(res.items || []);
-    } catch (_) {
+    } catch (err) {
       setHistoryItems([]);
+      setHistoryError(err.message || "Gagal memuat riwayat matching.");
     } finally {
       setLoadingHistory(false);
     }
@@ -370,11 +373,13 @@ export default function OSCLNPage() {
   const handleOpenHistoryJob = async (jobItem) => {
     setSelectedHistoryJob(jobItem);
     setLoadingJobRows(true);
+    setHistoryError("");
     try {
       const res = await getResults(jobItem.job_id, { skip: 0, limit: 100 });
       setHistoryJobRows(res);
-    } catch (_) {
+    } catch (err) {
       setHistoryJobRows(null);
+      setHistoryError(err.message || "Gagal memuat detail hasil matching.");
     } finally {
       setLoadingJobRows(false);
     }
@@ -671,7 +676,7 @@ export default function OSCLNPage() {
                   <div key={index} className="flex items-center gap-2">
                     <select aria-label={`Field pencocokan ${index+1}`} value={field} disabled={fieldLoading} onChange={e => {setMatchFields(previous => previous.map((f,i) => i === index ? e.target.value : f)); setPreviewData(null);}} className="w-full md:max-w-lg h-9 px-3 rounded-[var(--radius-control)] border border-[var(--color-line)] bg-white text-xs">
                       <option value="">Pilih field pencocokan…</option>
-                      {fieldOptions.map(option => <option key={option.value} value={option.value} disabled={!option.available || matchFields.some((f,i) => i !== index && f === option.value)}>{option.label}{!option.available && option.value !== "insured" ? " — mapping belum tersedia" : ""}</option>)}
+                      {fieldOptions.map(option => <option key={option.value} value={option.value} disabled={!option.available || matchFields.some((f,i) => i !== index && f === option.value)}>{option.label}{!option.available && option.value !== "insured" ? " - mapping belum tersedia" : ""}</option>)}
                     </select>
                     {matchFields.length > 1 && <button type="button" aria-label={`Hapus field ${index+1}`} onClick={() => {setMatchFields(previous => previous.filter((_,i) => i !== index)); setPreviewData(null);}} className="h-9 w-9 rounded border border-[var(--color-line)] flex items-center justify-center"><TrashIcon className="h-4 w-4" /></button>}
                   </div>
@@ -1123,6 +1128,16 @@ export default function OSCLNPage() {
             </Button>
           </div>
 
+          {historyError && (
+            <div
+              role="alert"
+              className="p-3 bg-[var(--color-danger-soft)] border border-[var(--color-danger)]/30 rounded-xl flex items-center gap-2 text-xs text-[var(--color-danger)]"
+            >
+              <ExclamationCircleIcon className="h-4 w-4 shrink-0" />
+              <span>{historyError}</span>
+            </div>
+          )}
+
           <Card className="overflow-hidden">
             <div className="overflow-x-auto">
               <table className="min-w-full text-xs border-collapse">
@@ -1214,7 +1229,7 @@ export default function OSCLNPage() {
               <div className="p-4 border-b border-[var(--color-line)] flex items-center justify-between">
                 <div>
                   <h3 className="text-sm font-bold text-[var(--color-ink)]">
-                    Detail Matching #{selectedHistoryJob.job_id} — {selectedHistoryJob.result_table}
+                    Detail Matching #{selectedHistoryJob.job_id} - {selectedHistoryJob.result_table}
                   </h3>
                   <p className="text-xs text-[var(--color-ink-muted)] font-mono">
                     {selectedHistoryJob.pov_label} | {selectedHistoryJob.match_expression}

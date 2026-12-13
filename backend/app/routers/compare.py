@@ -141,9 +141,8 @@ def list_jobs(
             db.execute(
                 text(
                     "SELECT EXISTS (SELECT 1 FROM information_schema.tables "
-                    "WHERE table_schema = :schema AND table_name = 'comparison_jobs')"
+                    "WHERE table_schema = 'public' AND table_name = 'osc_comparison_jobs')"
                 ),
-                {"schema": WEBOS_SCHEMA},
             ).scalar()
         )
     except Exception:

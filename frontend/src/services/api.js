@@ -355,14 +355,6 @@ export async function deleteLibraryEntry(jobId) {
 
 export const deleteActivityLogFile = deleteLibraryEntry;
 
-export async function deleteLibraryEntries(jobIds) {
-  return apiFetch("/api/master/library", {
-    method: "DELETE",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ job_ids: jobIds }),
-  });
-}
-
 export function exportMasterCsv(tipeData, cedant) {
   const params = new URLSearchParams({ source_results: "true" });
   if (tipeData) params.append("tipe_data", tipeData);

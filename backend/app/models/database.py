@@ -94,7 +94,6 @@ db_schema = os.getenv("DB_SCHEMA", "").strip()
 if db_schema and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]*", db_schema):
     raise RuntimeError("DB_SCHEMA must be a valid PostgreSQL schema name.")
 
-<<<<<<< Updated upstream
 WEBOS_SCHEMA = db_schema or "public"
 RESULT_SCHEMA = os.getenv("RESULT_SCHEMA", "").strip() or WEBOS_SCHEMA
 if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]*", RESULT_SCHEMA):
@@ -124,21 +123,19 @@ WEBOS_TABLES = {
 def webos_table(key: str) -> str:
     return f"{WEBOS_SCHEMA}.{WEBOS_TABLES[key]}"
 
+
 connect_timeout = int(os.getenv("DB_CONNECT_TIMEOUT", "20").strip() or "20")
-connect_args = {"connect_timeout": connect_timeout}
-=======
 options_parts = [
     "-c tcp_keepalives_idle=30",
     "-c tcp_keepalives_interval=10",
     "-c tcp_keepalives_count=6",
 ]
->>>>>>> Stashed changes
 if db_schema:
     options_parts.insert(0, f"-c search_path={db_schema},public")
 
 connect_args = {
     "application_name": (os.getenv("DB_APPLICATION_NAME") or "IndonesiaRe - OS Claims")[:63],
-    "connect_timeout": 10,
+    "connect_timeout": connect_timeout,
     "keepalives": 1,
     "keepalives_idle": 60,
     "keepalives_interval": 10,

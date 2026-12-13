@@ -3,20 +3,11 @@ FastAPI entry point — IndonesiaRe RU Claims (OS Claims Hub) API
 Run: uvicorn app.main:app --reload --port 8000
 """
 import logging
-<<<<<<< Updated upstream
-=======
 import os
-
->>>>>>> Stashed changes
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
-<<<<<<< Updated upstream
-from sqlalchemy.exc import OperationalError, SQLAlchemyError
-from .models.database import engine, fsi_engine, FSI_DB_SCHEMA, FSI_OSCLN_TABLE
-from .routers import compare_router, master_router, oscln_router
-=======
 from sqlalchemy.exc import (
     InterfaceError as SQLAlchemyInterfaceError,
     OperationalError as SQLAlchemyOperationalError,
@@ -31,7 +22,6 @@ from .models.database import (
     fsi_engine,
 )
 from .routers import auth_router, compare_router, master_router, oscln_router
->>>>>>> Stashed changes
 
 logging.basicConfig(
     level=logging.INFO,
@@ -136,20 +126,6 @@ app.include_router(auth_router)
 app.include_router(compare_router)
 app.include_router(master_router)
 app.include_router(oscln_router)
-
-
-@app.exception_handler(OperationalError)
-async def database_connection_error_handler(request: Request, exc: OperationalError):
-    logger.error(
-        "Database connection failed; returning service unavailable.",
-        exc_info=(type(exc), exc, exc.__traceback__),
-    )
-    return JSONResponse(
-        status_code=503,
-        content={
-            "detail": "Database unavailable. Check PostgreSQL connectivity and configuration."
-        },
-    )
 
 
 @app.get("/", tags=["health"])

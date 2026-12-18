@@ -154,7 +154,7 @@ def reconcile(internal, external, fields, pov, *, class_aliases=None, limit=1000
             if not comparable:missing.append('Currency berbeda atau belum tersedia; selisih asli tidak dihitung')
             if delta_idr is None:missing.append('Nominal atau kurs sesuai currency/periode belum tersedia atau ambigu')
             view['catatan']='; '.join(missing) or None
-            results.append({'match_key':' | '.join(str(display(record,f) or '') for f in fields),'ketersediaan':'ADA' if ismatch else 'TIDAK ADA','flag_match':view['flag_match'],'match_status':status,'diff_type':'matched' if ismatch else 'only_in_a','master_outstanding':numeric(ia) if ir else None,'cedant_outstanding':numeric(ea) if er else None,'variance':numeric(delta),'internal_row_count':len(ii.get(k,[])) if k else int(bool(ir)),'cedant_row_count':len(ee.get(k,[])) if k else int(bool(er)),'base_row':view,'compare_row':None})
+            results.append({'match_key':' | '.join(str(display(record,f) or '') for f in fields),'ketersediaan':'ADA' if ismatch else 'TIDAK ADA','flag_match':view['flag_match'],'match_status':status,'diff_type':'changed' if status=='matched_diff' else ('matched' if ismatch else ('only_in_a' if ir else 'only_in_b')),'master_outstanding':numeric(ia) if ir else None,'cedant_outstanding':numeric(ea) if er else None,'variance':numeric(delta),'internal_row_count':len(ii.get(k,[])) if k else int(bool(ir)),'cedant_row_count':len(ee.get(k,[])) if k else int(bool(er)),'base_row':view,'compare_row':None})
     def total(rows,indices,idr=False):
         amounts=[];currencies=set()
         for n in indices:

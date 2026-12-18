@@ -1014,6 +1014,169 @@ def _write_results_sheet(ws, rows: list, filter_types):
         ws.column_dimensions[ws.cell(row=1, column=ci).column_letter].width = 22
 
 
+_OSCLN_NUMERIC_COLS = {
+    "outstanding_cedant", "outstanding_internal", "outstanding_cedant_idr",
+    "outstanding_internal_idr", "selisih", "selisih_idr", "os_rate",
+    "surplus_infopack", "qs_infopack", "outstanding_infopack",
+    "outstanding_infopack_idr", "treaty_share_percent",
+    "outstanding_internal_net", "outstanding_internal_ourloss",
+    "outstanding_internal_idr_net", "outstanding_internal_idr_ourloss",
+    "selisih_net", "selisih_ourloss", "selisih_idr_net", "selisih_idr_ourloss",
+}
+
+
+def generate_oscln_matching_excel(
+    results: list[dict],
+    job_meta: dict,
+    saved_summary: Optional[dict] = None,
+    base_columns: Optional[list[str]] = None,
+) -> bytes:
+    """
+    Build a clean 4-sheet Excel report for OSCLN Customize Matching jobs:
+      1. Summary
+      2. Semua Hasil
+      3. Selisih
+      4. Tidak Cocok
+    """
+    wb = openpyxl.Workbook()
+    summary = saved_summary or {}
+
+    # ── Sheet 1: Summary ──
+    ws_sum = wb.active
+    ws_sum.title = "Summary"
+    ws_sum.merge_cells("A1:D1")
+    title_cell = ws_sum["A1"]
+    title_cell.value = "LAPORAN HASIL MATCHING OSCLN"
+    title_cell.font = Font(size=14, bold=True, color="FFFFFF")
+    title_cell.fill = FILL_HEADER
+    title_cell.alignment = Alignment(horizontal="center", vertical="center")
+    ws_sum.row_dimensions[1].height = 28
+
+    meta_rows = [
+        ("POV", summary.get("pov_label") or job_meta.get("sheet_a") or job_meta.get("tipe_data", "")),
+        ("Dataset", summary.get("dataset_type") or ""),
+        ("Tabel Cedant / InfoPack", summary.get("result_table") or job_meta.get("sheet_b") or job_meta.get("file_b_name", "")),
+        ("Sumber Internal", job_meta.get("file_a_name", "")),
+        ("Aturan Matching", job_meta.get("primary_key_col", "")),
+        ("Basis Internal", summary.get("internal_basis") or summary.get("primary_basis") or "net"),
+        ("Periode (Bulan/Tahun)", f"{job_meta.get('bulan', '')}/{job_meta.get('tahun', '')}"),
+    ]
+    for idx, (k, v) in enumerate(meta_rows, start=2):
+        ws_sum.cell(row=idx, column=1, value=k).font = FONT_BOLD
+        ws_sum.cell(row=idx, column=2, value=v)
+
+    start_row = 2 + len(meta_rows) + 2
+    for ci, heading in enumerate(["Metrik", "Nilai", "Keterangan"], start=1):
+        hc = ws_sum.cell(row=start_row, column=ci, value=heading)
+        hc.font = FONT_WHITE
+        hc.fill = FILL_HEADER
+        hc.border = THIN_BORDER
+
+    matched_exact = summary.get("matched_exact", job_meta.get("total_matched", 0))
+    matched_diff = summary.get("matched_diff", job_meta.get("total_changed", 0))
+    matched_unvalued = summary.get("matched_unvalued", 0)
+    total_matched = summary.get("total_matched", (matched_exact or 0) + (matched_diff or 0) + (matched_unvalued or 0))
+    not_matched = summary.get("not_matched", (job_meta.get("total_only_in_a", 0) or 0) + (job_meta.get("total_only_in_b", 0) or 0))
+
+    metric_rows = [
+        ("Total Baris Internal", summary.get("total_internal_rows", job_meta.get("total_rows_a", 0)), "Baris OSCLN dalam scope"),
+        ("Total Baris Cedant / InfoPack", summary.get("total_cedant_rows", job_meta.get("total_rows_b", 0)), "Baris tabel cedant dalam scope"),
+        ("Matched Exact", matched_exact, "Cocok tanpa selisih"),
+        ("Matched Selisih", matched_diff, "Cocok dengan selisih nominal"),
+        ("Matched Belum Ternilai", matched_unvalued, "Cocok namun nominal/kurs belum lengkap"),
+        ("Total Matched", total_matched, f"Match Rate: {summary.get('match_rate_pct', 0)}%"),
+        ("Tidak Cocok (NOT MATCHING)", not_matched, "Tidak ditemukan di sisi pembanding"),
+        ("Only in Internal", summary.get("only_in_internal", job_meta.get("total_only_in_a", 0)), "Hanya ada di OSCLN Internal"),
+        ("Only in Cedant / InfoPack", summary.get("only_in_cedant", job_meta.get("total_only_in_b", 0)), "Hanya ada di tabel Cedant / InfoPack"),
+        ("Total Internal (IDR)", summary.get("total_master_outstanding_idr"), "Basis utama dalam IDR"),
+        ("Total Cedant / InfoPack (IDR)", summary.get("total_cedant_outstanding_idr"), "Nominal pembanding dalam IDR"),
+        ("Total Selisih (IDR)", summary.get("total_variance_idr"), "Selisih total dalam IDR"),
+    ]
+    for offset, (label, val, note) in enumerate(metric_rows, start=1):
+        r_idx = start_row + offset
+        c1 = ws_sum.cell(row=r_idx, column=1, value=label)
+        c2 = ws_sum.cell(row=r_idx, column=2, value=val)
+        c3 = ws_sum.cell(row=r_idx, column=3, value=note)
+        for c in (c1, c2, c3):
+            c.border = THIN_BORDER
+        if isinstance(val, (int, float)) and "IDR" in label:
+            c2.number_format = "#,##0.00"
+    ws_sum.column_dimensions["A"].width = 30
+    ws_sum.column_dimensions["B"].width = 32
+    ws_sum.column_dimensions["C"].width = 40
+
+    # Tentukan daftar kolom bersih (tanpa helper __*)
+    cols: list[str] = [c for c in (base_columns or []) if not str(c).startswith("__")]
+    if not cols:
+        seen_cols: set[str] = set()
+        for r in results[:50]:
+            data_a = r.get("row_data_a") or {}
+            for k in data_a.keys():
+                if not str(k).startswith("__") and k not in seen_cols:
+                    seen_cols.add(k)
+                    cols.append(k)
+    if not cols:
+        cols = ["match_key", "ketersediaan", "master_outstanding", "cedant_outstanding", "variance"]
+
+    def _write_flat_sheet(ws, sheet_rows: list[dict]):
+        for ci, col_name in enumerate(cols, start=1):
+            hc = ws.cell(row=1, column=ci, value=col_name)
+            hc.font = FONT_WHITE
+            hc.fill = FILL_HEADER
+            hc.border = THIN_BORDER
+            hc.alignment = Alignment(horizontal="center")
+        ws.row_dimensions[1].height = 22
+        ws.freeze_panes = "A2"
+
+        for ri, row in enumerate(sheet_rows, start=2):
+            data_a = row.get("row_data_a") or {}
+            status = data_a.get("__match_status") or row.get("diff_type") or ""
+            fill = None
+            if status in ("matched_exact", "matched"):
+                fill = FILL_GREEN
+            elif status in ("matched_diff", "changed"):
+                fill = FILL_YELLOW
+            elif status in ("only_in_internal", "only_in_a"):
+                fill = FILL_RED
+            elif status in ("only_in_cedant", "only_in_b"):
+                fill = FILL_BLUE
+
+            for ci, col_name in enumerate(cols, start=1):
+                val = data_a.get(col_name)
+                if val is None and col_name == "match_key":
+                    val = row.get("primary_key_value")
+                cell = ws.cell(row=ri, column=ci, value=val)
+                cell.border = THIN_BORDER
+                if fill is not None:
+                    cell.fill = fill
+                if col_name in _OSCLN_NUMERIC_COLS and isinstance(val, (int, float)):
+                    cell.number_format = "#,##0.00"
+
+        for ci in range(1, min(len(cols) + 1, 40)):
+            ws.column_dimensions[ws.cell(row=1, column=ci).column_letter].width = 18
+
+    ws_all = wb.create_sheet("Semua Hasil")
+    _write_flat_sheet(ws_all, results)
+
+    diff_rows = [
+        r for r in results
+        if r.get("diff_type") == "changed"
+        or (r.get("row_data_a") or {}).get("__match_status") == "matched_diff"
+    ]
+    _write_flat_sheet(wb.create_sheet("Selisih"), diff_rows)
+
+    unmatched_rows = [
+        r for r in results
+        if r.get("diff_type") in ("only_in_a", "only_in_b")
+        or (r.get("row_data_a") or {}).get("__match_status") in ("only_in_internal", "only_in_cedant")
+    ]
+    _write_flat_sheet(wb.create_sheet("Tidak Cocok"), unmatched_rows)
+
+    buf = BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
 # ─────────────────────────────────────────────
 # Single-file ingestion (append to Master)
 # ─────────────────────────────────────────────

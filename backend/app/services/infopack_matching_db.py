@@ -231,7 +231,8 @@ def run_infopack_preview(db,fsi_db,payload,*,result_schema,webos_table,list_colu
     try:
         result = reconcile_bases(internal_rows, basis, compare)
     except ValueError as exc: raise HTTPException(status_code=422,detail=str(exc)) from exc
-    result['summary'].update(result_table=plan['table_name'],master_outstanding_col=basis,
+    result['summary'].update(result_table=plan['table_name'],cedant_code=code,cedant_name=name,
+        scope_periods=[{'year':y,'month':m} for y,m in periods],master_outstanding_col=basis,
         cedant_outstanding_col='Surplus/QS × treaty share RIU',treaty_source=f"{settings['schema']}.{settings['table']}",
         treaty_kind_columns=treaty['kind'],infopack_type=file_type,treaty_share_unit='percent_points')
     return result

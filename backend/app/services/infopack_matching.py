@@ -116,8 +116,9 @@ def reconcile_infopack(internal, infopack, treaties, fields, pov, *, class_alias
     def shown(row,field): return row.get(field) if row else None
     seen_i=set();seen_e=set();matched_bases=set();results=[];timestamp=datetime.now(timezone.utc).isoformat()
     total_delta=Decimal(0);total_idr=Decimal(0);raw_complete=True;idr_complete=True
+    matched_delta_idr=Decimal(0);matched_idr_complete=True
     statuses=defaultdict(int);matched=exact=diff=unvalued=0
-    counted_i={};counted_e={};raw_currencies=set()
+    counted_i={};counted_e={};matched_counted_i={};matched_counted_e={};raw_currencies=set()
     for pair in pairs:
         i,e=pair['i'],pair['e'];ir=internal[i] if i is not None else None;er=infopack[e] if e is not None else None
         leg=(e,pair['kind'] or 'UNKNOWN',normalized(pair['code'])) if er else None
@@ -143,6 +144,10 @@ def reconcile_infopack(internal, infopack, treaties, fields, pov, *, class_alias
         if fe: counted_e[leg]=(ea,eid,ec)
         ismatch=ir is not None and er is not None
         if ismatch:
+            if i not in matched_counted_i: matched_counted_i[i]=(ia,iid,ic)
+            if leg not in matched_counted_e: matched_counted_e[leg]=(ea,eid,ec)
+            if delta_idr is None: matched_idr_complete=False
+            else: matched_delta_idr+=delta_idr
             matched+=1;matched_bases.add(i if base_internal else leg)
             if not ready or ia is None or ea is None or not same_currency: unvalued+=1;match_status='matched_unvalued'
             elif ia==ea: exact+=1;match_status='matched_exact'
@@ -168,7 +173,8 @@ def reconcile_infopack(internal, infopack, treaties, fields, pov, *, class_alias
         results.append({'base_row':view,'compare_row':None,'match_key':str(shown(ir if base_internal else er,'loss_ref') or ''),
                         'flag_match':view['flag_match'],'ketersediaan':'ADA' if ismatch else 'TIDAK ADA','match_status':match_status,
                         'variance':number(delta),'master_outstanding':number(ia),'cedant_outstanding':number(ea),
-                        'diff_type':'matched' if ismatch else 'only_in_a'})
+                        'internal_row_count':int(bool(ir)),'cedant_row_count':int(bool(er)),
+                        'diff_type':'changed' if match_status=='matched_diff' else ('matched' if ismatch else ('only_in_a' if ir else 'only_in_b'))})
     def total(values,idr=False):
         items=list(values.values());index=1 if idr else 0
         if any(item[index] is None for item in items): return None
@@ -186,6 +192,7 @@ def reconcile_infopack(internal, infopack, treaties, fields, pov, *, class_alias
              'only_in_internal':sum(key(r) is None or key(r) not in ee for r in internal),
              'only_in_cedant':sum(key(r) is None or key(r) not in ii for r in infopack),
              'calculation_statuses':dict(statuses),'match_fields':fields,'aggregate_internal':False,'preview_limit':limit,
-             'truncated':limit is not None and len(results)>limit}
+             'truncated':limit is not None and len(results)>limit,
+             'matched_totals':{'internal_idr':total(matched_counted_i,True),'cedant_idr':total(matched_counted_e,True),'variance_idr':number(matched_delta_idr) if matched_idr_complete else None,'internal_rows':len(matched_counted_i),'cedant_rows':len(matched_counted_e)}}
     return {'summary':summary,'base_columns':result_columns(pov),'total_rows':len(results),
             'rows':results[:limit] if limit is not None else results,'all_rows':results if limit is None else None}

@@ -1,0 +1,60 @@
+# Environment & Secrets (keep .env.example only)
+.env
+.env.*
+*.env
+!.env.example
+
+# Cryptographic Keys, Certificates & Credentials
+*.pem
+*.key
+*.pub
+*.crt
+*.cer
+*.p12
+*.pfx
+*.jks
+private_key*
+public_key*
+credentials*.json
+client_secret*.json
+service-account*.json
+token*.json
+secrets/
+
+# Runtime Uploads & Local Databases
+uploads/*
+!uploads/.gitkeep
+*.db
+*.sqlite
+*.sqlite3
+
+# Python & Virtual Environments
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+*.pyd
+.Python
+venv/
+.venv/
+env/
+ENV/
+*.egg-info/
+.installed.cfg
+*.egg
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Logs & OS / Editor
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo

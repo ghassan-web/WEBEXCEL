@@ -6,7 +6,7 @@ Handles:
      and per-cedant result tables in hasil_rekonsiliasi.*
 All endpoints are scoped to the caller's session_id (X-Session-ID header).
 """
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 import json
 import logging
@@ -30,6 +30,7 @@ from ..services.excel_service import ingest_csv
 from ..models.database import webos_table
 from ..services.infopack_matching_db import fields_response as infopack_fields_response, run_infopack_preview
 from ..services.os_cedant_mapping import field_plan, source_columns, describe_fields, run_preview
+from ..services.os_cedant_matching import FIELDS as MATCH_FIELD_LABELS
 
 router = APIRouter(prefix="/api/oscln", tags=["oscln"])
 logger = logging.getLogger(__name__)
@@ -1030,34 +1031,78 @@ def save_custom_matching(
             status_code=422,
             detail="Tabel public.osc_comparison_jobs / public.osc_comparison_results belum tersedia pada database ini.",
         )
-    if "match_fields" in payload or str(payload.get("pov") or "").strip() in {"internal_vs_infopack", "infopack_vs_internal"}:
-        raise HTTPException(status_code=409, detail="Mode ini baru tersedia untuk Bandingkan Data. Penyimpanan matching belum diaktifkan.")
+
     outcome = _execute_custom_matching(db, fsi_db, payload, preview_limit=None)
     s = outcome["summary"]
-    all_rows = outcome["all_rows"] or []
+    all_rows = outcome.get("all_rows")
+    if all_rows is None:
+        all_rows = outcome.get("rows") or []
 
-    pair_desc = ", ".join(f"{p['master_col']}={p['cedant_col']}" for p in s["match_pairs"])
-    now = datetime.utcnow()
-    bulan = str(payload.get("reporting_month") or f"{now.month:02d}").zfill(2)
-    tahun = str(payload.get("reporting_year") or now.year)
+    # Bangun deskripsi aturan matching (mendukung field-based OS Cedant/InfoPack maupun legacy match_pairs)
+    if s.get("match_fields"):
+        field_labels = [MATCH_FIELD_LABELS.get(f, f) for f in s["match_fields"]]
+        parts = [" + ".join(field_labels)]
+        basis = s.get("internal_basis") or payload.get("internal_basis")
+        if basis:
+            basis_label = {"net": "Net", "ourloss": "Our Loss", "both": "Net & Our Loss"}.get(str(basis).lower(), str(basis))
+            parts.append(f"Basis: {basis_label}")
+        if s.get("infopack_type") or payload.get("infopack_type"):
+            parts.append(str(s.get("infopack_type") or payload.get("infopack_type")))
+        pair_desc = " | ".join(parts)
+    else:
+        pair_desc = ", ".join(
+            f"{p['master_col']}={p['cedant_col']}" for p in (s.get("match_pairs") or [])
+        ) or "Custom Matching"
+
+    # Tentukan periode (ambil dari filter payload, atau scope_periods jika tunggal, else UTC now)
+    now = datetime.now(timezone.utc)
+    raw_month = payload.get("reporting_month")
+    raw_year = payload.get("reporting_year")
+    if raw_month in (None, "") or raw_year in (None, ""):
+        scope_periods = s.get("scope_periods") or []
+        if len(scope_periods) == 1:
+            sp = scope_periods[0]
+            if isinstance(sp, dict):
+                raw_year = raw_year or sp.get("year")
+                raw_month = raw_month or sp.get("month")
+            elif isinstance(sp, (list, tuple)) and len(sp) == 2:
+                raw_year = raw_year or sp[0]
+                raw_month = raw_month or sp[1]
+            elif isinstance(sp, str):
+                tokens = sp.strip().split()
+                if len(tokens) == 2 and tokens[0].isdigit() and tokens[1].isdigit():
+                    raw_month = raw_month or tokens[0]
+                    raw_year = raw_year or tokens[1]
+    bulan = str(raw_month if raw_month not in (None, "") else f"{now.month:02d}").zfill(2)[:2]
+    tahun = str(raw_year if raw_year not in (None, "") else now.year)[:4]
+
+    result_table_name = s.get("result_table") or str(payload.get("result_table") or "")
+    pov_key = s.get("pov") or str(payload.get("pov") or "internal_vs_cedant")
+    pov_label = s.get("pov_label") or POV_CONFIG.get(pov_key, {}).get("label", pov_key)
+
+    summary_payload = {
+        "summary": s,
+        "base_columns": outcome.get("base_columns") or [],
+    }
 
     job = ComparisonJob(
         session_id=session_id,
         bulan=bulan,
         tahun=tahun,
-        tipe_data=f"{s['pov']}|{s['result_table']}",
-        primary_key_col=pair_desc[:100],
+        tipe_data=f"{pov_key}|{result_table_name}"[:255],
+        primary_key_col=pair_desc[:255],
         file_a_name=f"{FSI_DB_SCHEMA}.{FSI_OSCLN_TABLE}",
-        file_b_name=f"{RESULT_SCHEMA}.{s['result_table']}",
-        sheet_a=s["pov_label"],
-        sheet_b=s["result_table"],
+        file_b_name=f"{RESULT_SCHEMA}.{result_table_name}",
+        sheet_a=pov_label[:255],
+        sheet_b=result_table_name[:255],
         status="done",
-        total_rows_a=s["total_internal_rows"],
-        total_rows_b=s["total_cedant_rows"],
-        total_matched=s["matched_exact"],
-        total_changed=s["matched_diff"],
-        total_only_in_a=s["only_in_internal"],
-        total_only_in_b=s["only_in_cedant"],
+        total_rows_a=int(s.get("total_internal_rows") or 0),
+        total_rows_b=int(s.get("total_cedant_rows") or 0),
+        total_matched=int(s.get("matched_exact") or 0),
+        total_changed=int(s.get("matched_diff") or 0),
+        total_only_in_a=int(s.get("only_in_internal") or 0),
+        total_only_in_b=int(s.get("only_in_cedant") or 0),
+        summary_json=json.dumps(summary_payload, ensure_ascii=False, default=str),
     )
     db.add(job)
     db.commit()
@@ -1065,25 +1110,63 @@ def save_custom_matching(
 
     batch = []
     for item in all_rows:
+        base_row = item.get("base_row") or {}
+        match_status = item.get("match_status") or ""
+        diff_type = item.get("diff_type")
+        if match_status == "matched_diff":
+            diff_type = "changed"
+        elif match_status in {"matched_exact", "matched_unvalued"}:
+            diff_type = "matched"
+        elif match_status == "only_in_internal":
+            diff_type = "only_in_a"
+        elif match_status == "only_in_cedant":
+            diff_type = "only_in_b"
+        elif not diff_type:
+            diff_type = "matched" if item.get("ketersediaan") == "ADA" else "only_in_a"
+
         enriched_a = {
-            **(item["base_row"] or {}),
-            "__ketersediaan": item["ketersediaan"],
-            "__match_status": item["match_status"],
-            "__master_outstanding": item["master_outstanding"],
-            "__cedant_outstanding": item["cedant_outstanding"],
-            "__variance": item["variance"],
-            "__internal_row_count": item["internal_row_count"],
-            "__cedant_row_count": item["cedant_row_count"],
+            **base_row,
+            "__ketersediaan": item.get("ketersediaan"),
+            "__flag_match": item.get("flag_match") or base_row.get("flag_match"),
+            "__match_status": match_status,
+            "__master_outstanding": item.get("master_outstanding"),
+            "__cedant_outstanding": item.get("cedant_outstanding"),
+            "__variance": item.get("variance"),
+            "__master_outstanding_idr": (
+                base_row.get("outstanding_internal_idr")
+                if base_row.get("outstanding_internal_idr") is not None
+                else (
+                    base_row.get("outstanding_internal_idr_net")
+                    if base_row.get("outstanding_internal_idr_net") is not None
+                    else base_row.get("outstanding_internal_idr_ourloss")
+                )
+            ),
+            "__cedant_outstanding_idr": (
+                base_row.get("outstanding_cedant_idr")
+                if base_row.get("outstanding_cedant_idr") is not None
+                else base_row.get("outstanding_infopack_idr")
+            ),
+            "__variance_idr": (
+                base_row.get("selisih_idr")
+                if "selisih_idr" in base_row
+                else (
+                    base_row.get("selisih_idr_net")
+                    if "selisih_idr_net" in base_row
+                    else base_row.get("selisih_idr_ourloss")
+                )
+            ),
+            "__internal_row_count": item.get("internal_row_count", 1 if item.get("master_outstanding") is not None else 0),
+            "__cedant_row_count": item.get("cedant_row_count", 1 if item.get("cedant_outstanding") is not None else 0),
         }
-        changed_cols = ["variance"] if item["match_status"] == "matched_diff" else []
+        changed_cols = ["selisih", "selisih_idr"] if match_status == "matched_diff" else []
         batch.append(
             ComparisonResult(
                 job_id=job.id,
-                primary_key_value=str(item["match_key"])[:255],
-                diff_type=item["diff_type"],
-                row_data_a=json.dumps(enriched_a, ensure_ascii=False),
-                row_data_b=json.dumps(item["compare_row"], ensure_ascii=False)
-                if item["compare_row"]
+                primary_key_value=str(item.get("match_key") or base_row.get("match_id") or "")[:500],
+                diff_type=diff_type,
+                row_data_a=json.dumps(enriched_a, ensure_ascii=False, default=str),
+                row_data_b=json.dumps(item["compare_row"], ensure_ascii=False, default=str)
+                if item.get("compare_row")
                 else None,
                 changed_columns=json.dumps(changed_cols, ensure_ascii=False),
             )
@@ -1096,12 +1179,21 @@ def save_custom_matching(
         db.bulk_save_objects(batch)
         db.commit()
 
+    var_idr = s.get("total_variance_idr")
+    var_raw = s.get("total_variance")
+    if var_idr is not None:
+        var_text = f"selisih IDR {var_idr:,.2f}"
+    elif var_raw is not None:
+        var_text = f"selisih total {var_raw:,.2f}"
+    else:
+        var_text = "selisih multi-currency / belum ternilai"
+
     return {
         "job_id": job.id,
         "summary": s,
         "message": (
-            f"Data matching berhasil disimpan ({s['total_matched']} matched, "
-            f"{s['not_matched']} tidak cocok, selisih total {s['total_variance']:,.2f})."
+            f"Data matching berhasil disimpan ({s.get('total_matched', 0)} matched, "
+            f"{s.get('not_matched', 0)} tidak cocok, {var_text})."
         ),
     }
 
@@ -1117,7 +1209,7 @@ def list_custom_matching_history(
         return {"total": 0, "items": []}
     q = db.query(ComparisonJob).filter(
         ComparisonJob.session_id == session_id,
-        ComparisonJob.file_b_name.like(f"{RESULT_SCHEMA}.%"),
+        ComparisonJob.tipe_data.like("%|%"),
     )
     if pov and pov in POV_CONFIG:
         q = q.filter(ComparisonJob.tipe_data.like(f"{pov}|%"))
@@ -1128,7 +1220,21 @@ def list_custom_matching_history(
         parts = (j.tipe_data or "").split("|", 1)
         job_pov = parts[0] if parts else "internal_vs_cedant"
         res_table = parts[1] if len(parts) > 1 else (j.sheet_b or "")
-        total_matched = (j.total_matched or 0) + (j.total_changed or 0)
+
+        saved_meta = {}
+        if getattr(j, "summary_json", None):
+            try:
+                saved_meta = json.loads(j.summary_json) or {}
+            except Exception:
+                saved_meta = {}
+        saved_summary = saved_meta.get("summary") if isinstance(saved_meta, dict) else None
+        base_columns = saved_meta.get("base_columns") if isinstance(saved_meta, dict) else None
+
+        matched_exact = int(saved_summary.get("matched_exact", j.total_matched or 0)) if isinstance(saved_summary, dict) else (j.total_matched or 0)
+        matched_diff = int(saved_summary.get("matched_diff", j.total_changed or 0)) if isinstance(saved_summary, dict) else (j.total_changed or 0)
+        matched_unvalued = int(saved_summary.get("matched_unvalued", 0)) if isinstance(saved_summary, dict) else 0
+        total_matched = int(saved_summary.get("total_matched", matched_exact + matched_diff + matched_unvalued)) if isinstance(saved_summary, dict) else (matched_exact + matched_diff)
+
         items.append(
             {
                 "job_id": j.id,
@@ -1140,11 +1246,16 @@ def list_custom_matching_history(
                 "tahun": j.tahun,
                 "total_rows_a": j.total_rows_a,
                 "total_rows_b": j.total_rows_b,
-                "matched_exact": j.total_matched or 0,
-                "matched_diff": j.total_changed or 0,
+                "matched_exact": matched_exact,
+                "matched_diff": matched_diff,
+                "matched_unvalued": matched_unvalued,
                 "total_matched": total_matched,
                 "only_in_internal": j.total_only_in_a or 0,
                 "only_in_cedant": j.total_only_in_b or 0,
+                "total_variance_idr": saved_summary.get("total_variance_idr") if isinstance(saved_summary, dict) else None,
+                "internal_basis": saved_summary.get("internal_basis") if isinstance(saved_summary, dict) else None,
+                "summary": saved_summary,
+                "base_columns": base_columns,
                 "created_at": j.created_at.isoformat() if j.created_at else None,
             }
         )

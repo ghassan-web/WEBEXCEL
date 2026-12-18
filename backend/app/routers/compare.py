@@ -13,7 +13,12 @@ from sqlalchemy.orm import Session
 from io import BytesIO
 
 from ..models import get_db, get_session_id, WEBOS_SCHEMA, ComparisonJob, ComparisonResult
-from ..services.excel_service import compare_excel, get_sheet_names, generate_report_excel
+from ..services.excel_service import (
+    compare_excel,
+    get_sheet_names,
+    generate_report_excel,
+    generate_oscln_matching_excel,
+)
 
 router = APIRouter(prefix="/api/compare", tags=["compare"])
 logger = logging.getLogger(__name__)
@@ -234,27 +239,55 @@ def download_report(
         .all()
     )
 
-    comparison_result = {
+    parsed_rows = [_result_to_dict(r) for r in rows]
+    job_meta = {
+        "bulan": job.bulan,
+        "tahun": job.tahun,
+        "tipe_data": job.tipe_data,
+        "primary_key_col": job.primary_key_col,
+        "file_a_name": job.file_a_name,
+        "file_b_name": job.file_b_name,
         "sheet_a": job.sheet_a,
         "sheet_b": job.sheet_b,
         "total_rows_a": job.total_rows_a,
         "total_rows_b": job.total_rows_b,
-        "summary": {
-            "matched":   job.total_matched,
-            "changed":   job.total_changed,
-            "only_in_a": job.total_only_in_a,
-            "only_in_b": job.total_only_in_b,
-        },
-        "results": [_result_to_dict(r) for r in rows],
-    }
-    job_meta = {
-        "bulan": job.bulan, "tahun": job.tahun,
-        "tipe_data": job.tipe_data, "primary_key_col": job.primary_key_col,
-        "file_a_name": job.file_a_name, "file_b_name": job.file_b_name,
+        "total_matched": job.total_matched,
+        "total_changed": job.total_changed,
+        "total_only_in_a": job.total_only_in_a,
+        "total_only_in_b": job.total_only_in_b,
     }
 
-    excel_bytes = generate_report_excel(comparison_result, job_meta)
-    filename    = f"laporan_komparasi_{job.tahun}{job.bulan}_job{job.id}.xlsx"
+    is_oscln_matching = "|" in (job.tipe_data or "") or bool(getattr(job, "summary_json", None))
+    if is_oscln_matching:
+        saved_meta = {}
+        if getattr(job, "summary_json", None):
+            try:
+                saved_meta = json.loads(job.summary_json) or {}
+            except Exception:
+                saved_meta = {}
+        excel_bytes = generate_oscln_matching_excel(
+            parsed_rows,
+            job_meta,
+            saved_summary=saved_meta.get("summary") if isinstance(saved_meta, dict) else None,
+            base_columns=saved_meta.get("base_columns") if isinstance(saved_meta, dict) else None,
+        )
+        filename = f"matching_oscln_{job.tahun}{job.bulan}_job{job.id}.xlsx"
+    else:
+        comparison_result = {
+            "sheet_a": job.sheet_a,
+            "sheet_b": job.sheet_b,
+            "total_rows_a": job.total_rows_a,
+            "total_rows_b": job.total_rows_b,
+            "summary": {
+                "matched":   job.total_matched,
+                "changed":   job.total_changed,
+                "only_in_a": job.total_only_in_a,
+                "only_in_b": job.total_only_in_b,
+            },
+            "results": parsed_rows,
+        }
+        excel_bytes = generate_report_excel(comparison_result, job_meta)
+        filename = f"laporan_komparasi_{job.tahun}{job.bulan}_job{job.id}.xlsx"
 
     return StreamingResponse(
         BytesIO(excel_bytes),

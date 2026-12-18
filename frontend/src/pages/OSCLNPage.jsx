@@ -95,43 +95,11 @@ export default function OSCLNPage() {
   }, [cedants]);
   const [aggregateInternal, setAggregateInternal] = useState(true);
 
-  const infopackMatching = pov === 'internal_vs_infopack' || pov === 'infopack_vs_internal';
-  const fieldMatching = POV_LIST.some(item => item.value === pov);
-  const [infopackType, setInfopackType] = useState('PROPORTIONAL');
-  const [internalBasis, setInternalBasis] = useState('both');
-  const [treatyKindWarning,setTreatyKindWarning] = useState(false);
-  const [matchFields, setMatchFields] = useState(["loss_ref"]);
-  const [fieldOptions, setFieldOptions] = useState([]);
-  const [fieldLoading, setFieldLoading] = useState(false);
-  const [fieldError, setFieldError] = useState("");
-  const [amountMappingAvailable, setAmountMappingAvailable] = useState(false);
-  const [availableInternalBases, setAvailableInternalBases] = useState(null);
-  const basisAvailable = !infopackMatching || availableInternalBases === null ||
-    (internalBasis === "both"
-      ? ["net", "ourloss"].every((basis) => availableInternalBases.includes(basis))
-      : availableInternalBases.includes(internalBasis));
-  useEffect(() => {
-    let active = true;
-    setPreviewData(null); setActionError("");
-    setFieldOptions([]); setFieldError(""); setAmountMappingAvailable(false); setAvailableInternalBases(null);
-    if (!fieldMatching || !selectedTable) { setFieldLoading(false); return () => {active=false;}; }
-    setFieldLoading(true);
-    getOsCedantMatchingFields(selectedTable).then(res => {
-      if (active) {
-        setFieldOptions(res.fields || []);
-        setAmountMappingAvailable(Boolean(res.outstanding_available));
-        setAvailableInternalBases(res.available_internal_bases ?? null);
-        setTreatyKindWarning(infopackMatching && !(res.treaty_kind_columns || []).length);
-      }
-    }).catch(err => {if (active) setFieldError(err.message);}).finally(() => {if (active) setFieldLoading(false);});
-    return () => {active=false;};
-  }, [selectedTable, fieldMatching, infopackMatching, sources]);
-
   const [matchPairs, setMatchPairs] = useState([{ master_col: "", cedant_col: "" }]);
   const [masterOutstandingCol, setMasterOutstandingCol] = useState("");
   const [cedantOutstandingCol, setCedantOutstandingCol] = useState("");
 
-  /* ── Preview & Save State ── */
+  /* Preview & Save State */
   const [comparing, setComparing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [actionError, setActionError] = useState("");
@@ -141,12 +109,66 @@ export default function OSCLNPage() {
   const [rowSearch, setRowSearch] = useState("");
   const [page, setPage] = useState(0);
 
+  const infopackMatching = pov === "internal_vs_infopack" || pov === "infopack_vs_internal";
+  const fieldMatching = POV_LIST.some((item) => item.value === pov);
+  const [infopackType, setInfopackType] = useState("PROPORTIONAL");
+  const [internalBasis, setInternalBasis] = useState("both");
+  const [treatyKindWarning, setTreatyKindWarning] = useState(false);
+  const [matchFields, setMatchFields] = useState(["loss_ref"]);
+  const [fieldOptions, setFieldOptions] = useState([]);
+  const [fieldLoading, setFieldLoading] = useState(false);
+  const [fieldError, setFieldError] = useState("");
+  const [amountMappingAvailable, setAmountMappingAvailable] = useState(false);
+  const [availableInternalBases, setAvailableInternalBases] = useState(null);
+  const basisAvailable =
+    !infopackMatching ||
+    availableInternalBases === null ||
+    (internalBasis === "both"
+      ? ["net", "ourloss"].every((basis) => availableInternalBases.includes(basis))
+      : availableInternalBases.includes(internalBasis));
+
+  useEffect(() => {
+    let active = true;
+    setPreviewData(null);
+    setActionError("");
+    setFieldOptions([]);
+    setFieldError("");
+    setAmountMappingAvailable(false);
+    setAvailableInternalBases(null);
+    if (!fieldMatching || !selectedTable) {
+      setFieldLoading(false);
+      return () => {
+        active = false;
+      };
+    }
+    setFieldLoading(true);
+    getOsCedantMatchingFields(selectedTable)
+      .then((res) => {
+        if (active) {
+          setFieldOptions(res.fields || []);
+          setAmountMappingAvailable(Boolean(res.outstanding_available));
+          setAvailableInternalBases(res.available_internal_bases ?? null);
+          setTreatyKindWarning(infopackMatching && !(res.treaty_kind_columns || []).length);
+        }
+      })
+      .catch((err) => {
+        if (active) setFieldError(err.message);
+      })
+      .finally(() => {
+        if (active) setFieldLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [selectedTable, fieldMatching, infopackMatching, sources]);
+
   /* ── Saved History (for Summary & 4 POV tabs) ── */
   const [historyItems, setHistoryItems] = useState([]);
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [historyError, setHistoryError] = useState("");
   const [selectedHistoryJob, setSelectedHistoryJob] = useState(null);
   const [historyJobRows, setHistoryJobRows] = useState(null);
+  const [historyDetailPage, setHistoryDetailPage] = useState(0);
   const [loadingJobRows, setLoadingJobRows] = useState(false);
 
   /* ── Load DB Sources ── */
@@ -353,7 +375,11 @@ export default function OSCLNPage() {
 
   const handleSaveMatching = async () => {
     const payload = buildPayload();
-    if (!payload.result_table || (fieldMatching ? true : payload.match_pairs.length === 0)) {
+    if (!payload.result_table) {
+      setActionError("Pilih tabel database cedant terlebih dahulu.");
+      return;
+    }
+    if (fieldMatching ? !payload.match_fields.length || matchFields.some((f) => !f) : payload.match_pairs.length === 0) {
       setActionError("Jalankan atau lengkapi konfigurasi pencocokkan terlebih dahulu.");
       return;
     }
@@ -371,12 +397,13 @@ export default function OSCLNPage() {
     }
   };
 
-  const handleOpenHistoryJob = async (jobItem) => {
+  const handleOpenHistoryJob = async (jobItem, nextPage = 0) => {
     setSelectedHistoryJob(jobItem);
+    setHistoryDetailPage(nextPage);
     setLoadingJobRows(true);
     setHistoryError("");
     try {
-      const res = await getResults(jobItem.job_id, { skip: 0, limit: 100 });
+      const res = await getResults(jobItem.job_id, { skip: nextPage * PAGE_SIZE, limit: PAGE_SIZE });
       setHistoryJobRows(res);
     } catch (err) {
       setHistoryJobRows(null);
@@ -425,7 +452,7 @@ export default function OSCLNPage() {
     <div className="mx-auto w-full max-w-[1600px] px-4 sm:px-6 py-6 space-y-5 font-sans text-[var(--color-ink)] saas-page-enter">
       <PageHeader
         title="OSCLN Reconciliation & Matching"
-        description="Bandingkan data OSCLN Internal (fsi_db.clickhouse.oscln) terhadap tabel hasil per-cedant (hasil_rekonsiliasi) dengan pilihan field & POV bebas."
+        description="Bandingkan data OSCLN Internal (clickhouse.oscln) terhadap tabel hasil per-cedant dengan pilihan field & POV bebas."
         actions={
           <div className="flex items-center gap-2.5 flex-wrap">
             <Badge
@@ -453,29 +480,48 @@ export default function OSCLNPage() {
         }
       />
 
-      {/* ── Top 6-Tab Workspace Bar (mengikuti 5 POV + Customize Matching) ── */}
-      <div className="flex bg-[var(--color-surface)] p-1 rounded-[var(--radius-control)] border border-[var(--color-line)] shadow-2xs overflow-x-auto gap-1 w-full lg:w-fit">
-        {WORKSPACE_TABS.map((t) => {
-          const isActive = activeTab === t.id;
-          return (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => {
-                setActiveTab(t.id);
-                setSelectedHistoryJob(null);
-                setHistoryJobRows(null);
-              }}
-              className={`px-3.5 py-1.5 rounded-[calc(var(--radius-control)-2px)] text-xs font-bold whitespace-nowrap transition-all cursor-pointer ${
-                isActive
-                  ? "bg-[var(--color-brand)] text-white shadow-2xs"
-                  : "text-[var(--color-ink-muted)] hover:text-[var(--color-ink)] hover:bg-[var(--color-surface-sunken)]/60"
-              }`}
-            >
-              {t.label}
-            </button>
-          );
-        })}
+      {/* Top 6-Tab Workspace Bar dengan indikator jumlah hasil tersimpan per POV */}
+      <div className="w-full max-w-full overflow-x-auto">
+        <div className="inline-flex min-w-max bg-[var(--color-surface)] p-1 rounded-[var(--radius-control)] border border-[var(--color-line)] shadow-2xs gap-1">
+          {WORKSPACE_TABS.map((t) => {
+            const isActive = activeTab === t.id;
+            const savedCount =
+              t.id === "customize"
+                ? null
+                : t.id === "summary"
+                  ? historyItems.length
+                  : historyItems.filter((item) => item.pov === t.id).length;
+            return (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => {
+                  setActiveTab(t.id);
+                  setSelectedHistoryJob(null);
+                  setHistoryJobRows(null);
+                }}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[calc(var(--radius-control)-2px)] text-xs font-bold whitespace-nowrap transition-all cursor-pointer ${
+                  isActive
+                    ? "bg-[var(--color-brand)] text-white shadow-2xs"
+                    : "text-[var(--color-ink-muted)] hover:text-[var(--color-ink)] hover:bg-[var(--color-surface-sunken)]/60"
+                }`}
+              >
+                <span>{t.label}</span>
+                {savedCount !== null && savedCount > 0 && (
+                  <span
+                    className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono font-semibold ${
+                      isActive
+                        ? "bg-white/20 text-white"
+                        : "bg-[var(--color-surface-sunken)] text-[var(--color-ink-body)] border border-[var(--color-line)]"
+                    }`}
+                  >
+                    {savedCount}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
       </div>
 
       {/* ── Warning jika fsi_db belum terkonfigurasi/terhubung ── */}
@@ -493,31 +539,31 @@ export default function OSCLNPage() {
           TAB 0: CUSTOMIZE MATCHING (DATA MAPPING OS)
          ══════════════════════════════════════════════════════════════════ */}
       {activeTab === "customize" && (
-        <div className="flex flex-col gap-5">
-          <Card className="p-5 space-y-5">
+        <div className="flex flex-col gap-5 min-w-0">
+          <Card className="p-4 sm:p-5 space-y-5 min-w-0">
             {/* Header Bar: Title + Searchable Pilih Tabel Database */}
-            <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 pb-4 border-b border-[var(--color-line)]">
-              <div>
-                <div className="flex items-center gap-2">
-                  <ArrowsRightLeftIcon className="h-5 w-5 text-[var(--color-brand)]" />
+            <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 pb-4 border-b border-[var(--color-line)] min-w-0">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <ArrowsRightLeftIcon className="h-5 w-5 text-[var(--color-brand)] shrink-0" />
                   <h2 className="text-base font-bold text-[var(--color-ink)]">
                     Data Mapping OS{" "}
                     {selectedTable && (
-                      <span className="text-[var(--color-brand)] font-mono">
+                      <span className="text-[var(--color-brand)] font-mono break-all">
                         : {selectedTable}
                       </span>
                     )}
                   </h2>
                 </div>
                 <p className="text-xs text-[var(--color-ink-muted)] mt-1">
-                  Pilih POV, tabel hasil cedant di <code className="font-mono">hasil_rekonsiliasi</code>, lalu pilih field pencocokan untuk membandingkan Outstanding.
+                  Pilih POV, tabel hasil cedant/InfoPack, lalu pilih field pencocokan untuk membandingkan Outstanding.
                 </p>
               </div>
 
               {/* Searchable Dropdown: Pilih Tabel Database */}
-              <div className="w-full lg:w-80 relative" ref={tableDropdownRef}>
+              <div className="w-full lg:w-72 xl:w-80 shrink-0 relative" ref={tableDropdownRef}>
                 <label className="text-[11px] font-bold uppercase tracking-wide text-[var(--color-ink-muted)] mb-1 block">
-                  Pilih Tabel Database (hasil_rekonsiliasi)
+                  Pilih Tabel Database Cedant / InfoPack
                 </label>
                 <button
                   type="button"
@@ -548,7 +594,7 @@ export default function OSCLNPage() {
                     <div className="max-h-60 overflow-y-auto divide-y divide-[var(--color-line)]/50">
                       {filteredTables.length === 0 ? (
                         <div className="px-3 py-4 text-center text-xs text-[var(--color-ink-muted)]">
-                          Tidak ada tabel ditemukan di schema hasil_rekonsiliasi.
+                          Tidak ada tabel hasil cedant/InfoPack yang ditemukan.
                         </div>
                       ) : (
                         filteredTables.map((t) => {
@@ -591,10 +637,10 @@ export default function OSCLNPage() {
               </div>
             </div>
 
-            {/* Row 1: POV Selector + Period Filter + Reset Button */}
-            <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
-              <div className="md:col-span-4">
-                <label className="text-[11px] font-bold uppercase tracking-wide text-[var(--color-ink-muted)] mb-1 block">
+            {/* Row 1: POV Selector + Period Filter + Cedant Filter + Reset Button */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-12 gap-3 items-end">
+              <div className="min-w-0 xl:col-span-4">
+                <label className="text-[11px] font-bold uppercase tracking-wide text-[var(--color-ink-muted)] mb-1 block truncate">
                   Point of View (POV)
                 </label>
                 <select
@@ -613,8 +659,8 @@ export default function OSCLNPage() {
                 </select>
               </div>
 
-              <div className="md:col-span-3">
-                <label className="text-[11px] font-bold uppercase tracking-wide text-[var(--color-ink-muted)] mb-1 block">
+              <div className="min-w-0 xl:col-span-3">
+                <label className="text-[11px] font-bold uppercase tracking-wide text-[var(--color-ink-muted)] mb-1 block truncate">
                   Periode Tabel Pembanding (Opsional)
                 </label>
                 <select
@@ -642,8 +688,8 @@ export default function OSCLNPage() {
                 </select>
               </div>
 
-              <div className="md:col-span-3">
-                <label htmlFor="oscln-cedant-filter" className="text-[11px] font-bold uppercase tracking-wide text-[var(--color-ink-muted)] mb-1 block">
+              <div className="min-w-0 xl:col-span-3">
+                <label htmlFor="oscln-cedant-filter" className="text-[11px] font-bold uppercase tracking-wide text-[var(--color-ink-muted)] mb-1 block truncate">
                   Filter Cedant OSCLN (Opsional)
                 </label>
                 <SearchableCodeSelect
@@ -652,57 +698,170 @@ export default function OSCLNPage() {
                   value={cedantFilter}
                   onChange={setCedantFilter}
                   disabled={cedantsLoading || Boolean(cedantsError)}
-                  placeholder={cedantsLoading ? "Memuat daftar cedant…" : "Cari nama atau kode cedant"}
+                  placeholder={cedantsLoading ? "Memuat daftar cedant..." : "Cari nama atau kode cedant"}
                   clearLabel="Tanpa filter tambahan"
                 />
                 {cedantsError && <p role="status" className="mt-1 text-xs text-[var(--color-danger)]">Daftar cedant belum bisa dimuat.</p>}
               </div>
 
-              <div className="md:col-span-2 flex justify-end">
-                <Button variant="secondary" size="sm" onClick={handleResetComparison}>
-                  Reset Perbandingan
+              <div className="min-w-0 xl:col-span-2 flex sm:justify-end">
+                <Button variant="secondary" size="sm" onClick={handleResetComparison} className="w-full sm:w-auto whitespace-nowrap">
+                  Reset
                 </Button>
               </div>
             </div>
 
             {fieldMatching ? (
-              <div className="rounded-xl border border-[var(--color-line)] bg-[var(--color-surface-sunken)]/40 p-4 space-y-3">
+              <div className="rounded-xl border border-[var(--color-line)] bg-[var(--color-surface-sunken)]/50 p-4 space-y-4 min-w-0">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs font-bold">Field Pencocokan</span>
+                  <span className="text-xs font-bold text-[var(--color-ink)]">Field Pencocokan</span>
                   <span className="text-xs text-[var(--color-ink-muted)]">Kolom kedua sisi mengikuti mapping tersimpan</span>
                 </div>
-                {fieldLoading && <p className="text-xs">Memuat field dari mapping…</p>}
-                {fieldError && <p role="alert" className="text-xs text-[var(--color-danger)]">{fieldError}</p>}
-                {matchFields.map((field,index) => (
-                  <div key={index} className="flex items-center gap-2">
-                    <select aria-label={`Field pencocokan ${index+1}`} value={field} disabled={fieldLoading} onChange={e => {setMatchFields(previous => previous.map((f,i) => i === index ? e.target.value : f)); setPreviewData(null);}} className="w-full md:max-w-lg h-9 px-3 rounded-[var(--radius-control)] border border-[var(--color-line)] bg-white text-xs">
-                      <option value="">Pilih field pencocokan…</option>
-                      {fieldOptions.map(option => <option key={option.value} value={option.value} disabled={!option.available || matchFields.some((f,i) => i !== index && f === option.value)}>{option.label}{!option.available && option.value !== "insured" ? " - mapping belum tersedia" : ""}</option>)}
-                    </select>
-                    {matchFields.length > 1 && <button type="button" aria-label={`Hapus field ${index+1}`} onClick={() => {setMatchFields(previous => previous.filter((_,i) => i !== index)); setPreviewData(null);}} className="h-9 w-9 rounded border border-[var(--color-line)] flex items-center justify-center"><TrashIcon className="h-4 w-4" /></button>}
+
+                {!selectedTable && (
+                  <div className="rounded-lg border border-[var(--color-brand-line)] bg-[var(--color-brand-soft)]/60 px-3.5 py-2.5 text-xs text-[var(--color-brand)] font-medium">
+                    Pilih tabel database cedant / InfoPack pada dropdown di kanan atas untuk memuat daftar field pencocokan.
                   </div>
-                ))}
-                <Button variant="secondary" size="xs" disabled={fieldLoading || matchFields.length >= fieldOptions.filter(o => o.available).length} onClick={() => {setMatchFields(previous => [...previous,""]); setPreviewData(null);}}><PlusIcon className="h-3.5 w-3.5" />Tambah Pencocokan</Button>
-                <label className="block w-full max-w-xs text-xs font-semibold">
-                  Basis Outstanding Internal
-                  <select
-                    value={internalBasis}
-                    disabled={comparing}
-                    onChange={(event) => { setInternalBasis(event.target.value); setPreviewData(null); }}
-                    className="mt-1 h-9 w-full rounded-[var(--radius-control)] border border-[var(--color-line)] bg-[var(--color-surface)] px-3 text-xs"
-                  >
-                    <option value="net">Net</option>
-                    <option value="ourloss">Our Loss</option>
-                    <option value="both">Keduanya</option>
-                  </select>
-                </label>
-                <p className="text-xs text-[var(--color-ink-muted)]">Semua field yang dipilih harus cocok (AND). Cedant dan periode selalu dibatasi otomatis.</p>
-                {infopackMatching && <div className="space-y-2"><label className="block text-xs">Tipe InfoPack<select aria-label="Tipe InfoPack untuk matching" value={infopackType} onChange={e=>setInfopackType(e.target.value)} className="ml-3 rounded border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-2"><option value="PROPORTIONAL">Proportional</option><option value="NON-PROPORTIONAL">Non-proportional</option></select></label><p className="text-xs text-[var(--color-ink-muted)]">OSCLN refcode menghubungkan klaim ke treaty. Surplus atau QS dikalikan share RIU sebelum dibandingkan. XOL belum dihitung dengan rumus ini.</p>{treatyKindWarning&&<p className="text-xs text-[var(--color-warning)]">Kolom jenis/nama treaty belum dikenali. Klaim tetap ditampilkan, tetapi nilai RIU belum dapat dihitung sebelum jenis treaty jelas.</p>}</div>}
-                <div className="border-t border-[var(--color-line)] pt-3 text-xs">{infopackMatching ? "Pembanding InfoPack: Surplus/QS × share RIU." : "Pembanding: Outstanding CEDANT."} Selisih IDR mengikuti arah POV dan kurs sesuai periode. Uji periode 2026 mengecualikan dokumen MC1 dari OSCLN.</div>
-                {!fieldLoading && !fieldError && amountMappingAvailable && !basisAvailable && (
-                  <p role="alert" className="text-xs text-[var(--color-danger)]">Basis yang dipilih belum tersedia di OSCLN. Pilih basis yang tersedia.</p>
                 )}
-                {!fieldLoading && !fieldError && !amountMappingAvailable && <p role="alert" className="text-xs text-[var(--color-danger)]">{infopackMatching?'Mapping Surplus/QS, refcode, atau nominal internal belum tersedia.':'Mapping Outstanding cedant atau nominal internal belum tersedia.'}</p>}
+
+                {fieldLoading && <p className="text-xs text-[var(--color-ink-muted)]">Memuat field dari mapping...</p>}
+                {fieldError && <p role="alert" className="text-xs text-[var(--color-danger)]">{fieldError}</p>}
+
+                <div className="space-y-2.5">
+                  {matchFields.map((field, index) => (
+                    <div key={index} className="flex items-center gap-2">
+                      <select
+                        aria-label={`Field pencocokan ${index + 1}`}
+                        value={field}
+                        disabled={!selectedTable || fieldLoading}
+                        onChange={(e) => {
+                          setMatchFields((previous) =>
+                            previous.map((f, i) => (i === index ? e.target.value : f))
+                          );
+                          setPreviewData(null);
+                        }}
+                        className="w-full md:max-w-lg h-9 px-3 rounded-[var(--radius-control)] border border-[var(--color-line)] bg-white text-xs disabled:bg-[var(--color-surface-sunken)] disabled:text-[var(--color-ink-muted)]"
+                      >
+                        <option value="">Pilih field pencocokan...</option>
+                        {fieldOptions.map((option) => (
+                          <option
+                            key={option.value}
+                            value={option.value}
+                            disabled={
+                              !option.available ||
+                              matchFields.some((f, i) => i !== index && f === option.value)
+                            }
+                          >
+                            {option.label}
+                            {!option.available && option.value !== "insured"
+                              ? " - mapping belum tersedia"
+                              : ""}
+                          </option>
+                        ))}
+                      </select>
+                      {matchFields.length > 1 && (
+                        <button
+                          type="button"
+                          aria-label={`Hapus field ${index + 1}`}
+                          onClick={() => {
+                            setMatchFields((previous) => previous.filter((_, i) => i !== index));
+                            setPreviewData(null);
+                          }}
+                          className="h-9 w-9 shrink-0 rounded-[var(--radius-control)] border border-[var(--color-line)] bg-white hover:bg-[var(--color-danger-soft)] hover:text-[var(--color-danger)] flex items-center justify-center transition-colors cursor-pointer"
+                        >
+                          <TrashIcon className="h-4 w-4" />
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+
+                <div className="flex flex-wrap items-end gap-4 pt-1">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    icon={PlusIcon}
+                    disabled={
+                      !selectedTable ||
+                      fieldLoading ||
+                      matchFields.length >= fieldOptions.filter((o) => o.available).length
+                    }
+                    onClick={() => {
+                      setMatchFields((previous) => [...previous, ""]);
+                      setPreviewData(null);
+                    }}
+                  >
+                    Tambah Pencocokan
+                  </Button>
+
+                  <label className="block w-full sm:w-56 text-xs font-semibold text-[var(--color-ink)]">
+                    <span className="block text-[11px] font-bold uppercase tracking-wide text-[var(--color-ink-muted)] mb-1">
+                      Basis Outstanding Internal
+                    </span>
+                    <select
+                      value={internalBasis}
+                      disabled={comparing}
+                      onChange={(event) => {
+                        setInternalBasis(event.target.value);
+                        setPreviewData(null);
+                      }}
+                      className="h-9 w-full rounded-[var(--radius-control)] border border-[var(--color-line)] bg-white px-3 text-xs font-medium"
+                    >
+                      <option value="net">Net</option>
+                      <option value="ourloss">Our Loss</option>
+                      <option value="both">Keduanya (Net &amp; Our Loss)</option>
+                    </select>
+                  </label>
+
+                  {infopackMatching && (
+                    <label className="block w-full sm:w-56 text-xs font-semibold text-[var(--color-ink)]">
+                      <span className="block text-[11px] font-bold uppercase tracking-wide text-[var(--color-ink-muted)] mb-1">
+                        Tipe InfoPack
+                      </span>
+                      <select
+                        aria-label="Tipe InfoPack untuk matching"
+                        value={infopackType}
+                        onChange={(e) => setInfopackType(e.target.value)}
+                        className="h-9 w-full rounded-[var(--radius-control)] border border-[var(--color-line)] bg-white px-3 text-xs font-medium"
+                      >
+                        <option value="PROPORTIONAL">Proportional</option>
+                        <option value="NON-PROPORTIONAL">Non-proportional</option>
+                      </select>
+                    </label>
+                  )}
+                </div>
+
+                <div className="border-t border-[var(--color-line)] pt-3 space-y-1 text-xs text-[var(--color-ink-muted)]">
+                  <p>
+                    Semua field yang dipilih harus cocok (AND). Cedant dan periode dibatasi otomatis.{" "}
+                    {infopackMatching
+                      ? "Pembanding InfoPack: Surplus/QS x share RIU (XOL belum dihitung dengan rumus ini)."
+                      : "Pembanding: Outstanding CEDANT."}
+                  </p>
+                  <p>
+                    Selisih IDR mengikuti arah POV dan kurs sesuai periode. Periode 2026 mengecualikan dokumen MC1 dari OSCLN.
+                  </p>
+                </div>
+
+                {infopackMatching && treatyKindWarning && (
+                  <p className="text-xs text-[var(--color-warning)]">
+                    Kolom jenis/nama treaty belum dikenali. Klaim tetap ditampilkan, tetapi nilai RIU belum dapat dihitung sebelum jenis treaty jelas.
+                  </p>
+                )}
+
+                {selectedTable && !fieldLoading && !fieldError && amountMappingAvailable && !basisAvailable && (
+                  <p role="alert" className="text-xs text-[var(--color-danger)] font-medium">
+                    Basis yang dipilih belum tersedia di OSCLN. Pilih basis yang tersedia.
+                  </p>
+                )}
+
+                {selectedTable && !fieldLoading && !fieldError && !amountMappingAvailable && (
+                  <p role="alert" className="text-xs text-[var(--color-danger)] font-medium">
+                    {infopackMatching
+                      ? "Mapping Surplus/QS, refcode, atau nominal internal belum tersedia untuk tabel ini."
+                      : "Mapping Outstanding cedant atau nominal internal belum tersedia untuk tabel ini."}
+                  </p>
+                )}
               </div>
             ) : (<>
             {/* Row 2: Dynamic Field Matching Pairs (Pilih Kolom Master = Pilih Kolom Cedant) */}
@@ -888,8 +1047,8 @@ export default function OSCLNPage() {
               <Button
                 variant="secondary"
                 onClick={handleSaveMatching}
-                disabled={fieldMatching || saving || !previewData}
-                className="!border-emerald-600 !bg-emerald-600 !text-white hover:!bg-emerald-700 disabled:opacity-40"
+                disabled={saving || !previewData || !selectedTable || (fieldMatching && (fieldLoading || Boolean(fieldError) || !amountMappingAvailable || !basisAvailable || matchFields.some(f => !fieldOptions.some(o => o.value === f && o.available))))}
+                className="!border-emerald-600 !bg-emerald-600 !text-white hover:!bg-emerald-700 disabled:!bg-slate-100 disabled:!border-slate-200 disabled:!text-slate-400 disabled:opacity-100"
               >
                 {saving ? "Menyimpan..." : "Update Data Matching"}
               </Button>
@@ -923,7 +1082,7 @@ export default function OSCLNPage() {
                 <MetricTile
                   label={fieldMatching ? `Total ${previewData.summary.primary_basis === "ourloss" ? "Our Loss" : "Net"} Internal (IDR)` : "Total Master OS"}
                   value={fmtCurrency(fieldMatching ? previewData.summary.total_master_outstanding_idr : previewData.summary.total_master_outstanding)}
-                  hint={previewData.summary.master_outstanding_col || "—"}
+                  hint={previewData.summary.master_outstanding_col || "-"}
                 />
                 <MetricTile
                   label={fieldMatching ? `Total Selisih ${previewData.summary.primary_basis === "ourloss" ? "Our Loss" : "Net"} (IDR)` : "Total Selisih (Variance)"}
@@ -1060,7 +1219,7 @@ export default function OSCLNPage() {
                                   className="px-3 py-2 text-[var(--color-ink-body)] max-w-[200px] truncate"
                                   title={String(row.base_row?.[col] ?? "")}
                                 >
-                                  {row.base_row?.[col] ?? "—"}
+                                  {row.base_row?.[col] ?? "-"}
                                 </td>
                               ))}
                             </tr>
@@ -1227,81 +1386,140 @@ export default function OSCLNPage() {
           </Card>
 
           {/* Detail Saved Job Drawer/Card */}
-          {selectedHistoryJob && (
-            <Card className="overflow-hidden">
-              <div className="p-4 border-b border-[var(--color-line)] flex items-center justify-between">
-                <div>
-                  <h3 className="text-sm font-bold text-[var(--color-ink)]">
-                    Detail Matching #{selectedHistoryJob.job_id} - {selectedHistoryJob.result_table}
-                  </h3>
-                  <p className="text-xs text-[var(--color-ink-muted)] font-mono">
-                    {selectedHistoryJob.pov_label} | {selectedHistoryJob.match_expression}
-                  </p>
-                </div>
-                <Button
-                  variant="secondary"
-                  size="xs"
-                  icon={ArrowDownTrayIcon}
-                  onClick={() => downloadReport(selectedHistoryJob.job_id)}
-                >
-                  Download Excel
-                </Button>
-              </div>
-              <div className="overflow-x-auto">
-                <table className="min-w-full text-xs border-collapse">
-                  <thead>
-                    <tr className="bg-[var(--color-surface-sunken)] border-b border-[var(--color-line)] text-[11px] uppercase font-bold text-[var(--color-ink-muted)]">
-                      <th className="px-3 py-2.5 text-left">Match Key</th>
-                      <th className="px-3 py-2.5 text-left">Ketersediaan</th>
-                      <th className="px-3 py-2.5 text-right">Master OS</th>
-                      <th className="px-3 py-2.5 text-right">Cedant OS</th>
-                      <th className="px-3 py-2.5 text-right">Selisih (Variance)</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[var(--color-line)]/60">
-                    {loadingJobRows ? (
-                      <tr>
-                        <td colSpan={5} className="py-8 text-center text-[var(--color-ink-muted)]">
-                          Memuat detail baris...
-                        </td>
-                      </tr>
-                    ) : (
-                      (historyJobRows?.results || []).map((row) => {
-                        const a = row.row_data_a || {};
-                        const ketersediaan = a.__ketersediaan || (row.diff_type === "matched" || row.diff_type === "changed" ? "ADA" : "TIDAK ADA");
-                        const variance = a.__variance ?? 0;
-                        return (
-                          <tr key={row.id} className="hover:bg-[var(--color-surface-sunken)]/40">
-                            <td className="px-3 py-2 font-mono font-semibold">
-                              {row.primary_key_value}
-                            </td>
-                            <td className="px-3 py-2">
-                              <Badge tone={ketersediaan === "ADA" ? "valid" : "danger"}>
-                                {ketersediaan}
-                              </Badge>
-                            </td>
-                            <td className="px-3 py-2 text-right font-mono">
-                              {fmtCurrency(a.__master_outstanding)}
-                            </td>
-                            <td className="px-3 py-2 text-right font-mono">
-                              {fmtCurrency(a.__cedant_outstanding)}
-                            </td>
-                            <td
-                              className={`px-3 py-2 text-right font-mono font-bold ${
-                                variance !== 0 ? "text-[var(--color-danger)]" : "text-[var(--color-valid)]"
-                              }`}
-                            >
-                              {fmtCurrency(variance)}
-                            </td>
+          {selectedHistoryJob && (() => {
+            const savedSummary = selectedHistoryJob.summary;
+            const savedCols = selectedHistoryJob.base_columns;
+            const hasRichTable = Boolean(savedSummary && Array.isArray(savedCols) && savedCols.length > 0);
+            const rawDetailRows = historyJobRows?.results || [];
+            const detailTotal = historyJobRows?.total ?? rawDetailRows.length;
+            const detailTotalPages = Math.max(1, Math.ceil(detailTotal / PAGE_SIZE));
+            const adaptedRows = rawDetailRows.map((row) => {
+              const a = row.row_data_a || {};
+              return {
+                match_key: row.primary_key_value,
+                ketersediaan: a.__ketersediaan || (row.diff_type === "matched" || row.diff_type === "changed" ? "ADA" : "TIDAK ADA"),
+                flag_match: a.__flag_match || a.flag_match || (row.diff_type === "matched" || row.diff_type === "changed" ? "MATCHING" : "NOT MATCHING"),
+                match_status: a.__match_status || row.diff_type,
+                master_outstanding: a.__master_outstanding ?? null,
+                cedant_outstanding: a.__cedant_outstanding ?? null,
+                variance: a.__variance ?? null,
+                base_row: a,
+              };
+            });
+
+            return (
+              <div className="space-y-4">
+                {hasRichTable && (
+                  <ReconciliationSummary summary={savedSummary} formatAmount={fmtCurrency} />
+                )}
+                <Card className="overflow-hidden">
+                  <div className="p-4 border-b border-[var(--color-line)] flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h3 className="text-sm font-bold text-[var(--color-ink)]">
+                        Detail Matching #{selectedHistoryJob.job_id} - {selectedHistoryJob.result_table}
+                      </h3>
+                      <p className="text-xs text-[var(--color-ink-muted)] font-mono">
+                        {selectedHistoryJob.pov_label} | {selectedHistoryJob.match_expression}
+                      </p>
+                    </div>
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      icon={ArrowDownTrayIcon}
+                      onClick={() => downloadReport(selectedHistoryJob.job_id)}
+                    >
+                      Download Excel
+                    </Button>
+                  </div>
+
+                  {loadingJobRows ? (
+                    <div className="py-10 text-center text-xs text-[var(--color-ink-muted)]">
+                      Memuat detail baris...
+                    </div>
+                  ) : hasRichTable ? (
+                    <OSCedantMatchTable
+                      rows={adaptedRows}
+                      columns={savedCols}
+                      summary={savedSummary}
+                      previewRows={adaptedRows}
+                    />
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="min-w-full text-xs border-collapse">
+                        <thead>
+                          <tr className="bg-[var(--color-surface-sunken)] border-b border-[var(--color-line)] text-[11px] uppercase font-bold text-[var(--color-ink-muted)]">
+                            <th className="px-3 py-2.5 text-left">Match Key</th>
+                            <th className="px-3 py-2.5 text-left">Ketersediaan</th>
+                            <th className="px-3 py-2.5 text-right">Master OS</th>
+                            <th className="px-3 py-2.5 text-right">Cedant OS</th>
+                            <th className="px-3 py-2.5 text-right">Selisih (Variance)</th>
                           </tr>
-                        );
-                      })
-                    )}
-                  </tbody>
-                </table>
+                        </thead>
+                        <tbody className="divide-y divide-[var(--color-line)]/60">
+                          {rawDetailRows.map((row) => {
+                            const a = row.row_data_a || {};
+                            const ketersediaan = a.__ketersediaan || (row.diff_type === "matched" || row.diff_type === "changed" ? "ADA" : "TIDAK ADA");
+                            const variance = a.__variance ?? null;
+                            return (
+                              <tr key={row.id} className="hover:bg-[var(--color-surface-sunken)]/40">
+                                <td className="px-3 py-2 font-mono font-semibold">
+                                  {row.primary_key_value}
+                                </td>
+                                <td className="px-3 py-2">
+                                  <Badge tone={ketersediaan === "ADA" ? "valid" : "danger"}>
+                                    {ketersediaan}
+                                  </Badge>
+                                </td>
+                                <td className="px-3 py-2 text-right font-mono">
+                                  {fmtCurrency(a.__master_outstanding)}
+                                </td>
+                                <td className="px-3 py-2 text-right font-mono">
+                                  {fmtCurrency(a.__cedant_outstanding)}
+                                </td>
+                                <td
+                                  className={`px-3 py-2 text-right font-mono font-bold ${
+                                    variance !== null && variance !== 0 ? "text-[var(--color-danger)]" : "text-[var(--color-valid)]"
+                                  }`}
+                                >
+                                  {fmtCurrency(variance)}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  {detailTotalPages > 1 && (
+                    <div className="px-4 py-3 border-t border-[var(--color-line)] flex items-center justify-between text-xs text-[var(--color-ink-muted)]">
+                      <span>
+                        Halaman {historyDetailPage + 1} dari {detailTotalPages} ({detailTotal.toLocaleString("id-ID")} baris tersimpan)
+                      </span>
+                      <div className="flex gap-2">
+                        <Button
+                          variant="secondary"
+                          size="xs"
+                          disabled={loadingJobRows || historyDetailPage === 0}
+                          onClick={() => handleOpenHistoryJob(selectedHistoryJob, Math.max(0, historyDetailPage - 1))}
+                        >
+                          Sebelumnya
+                        </Button>
+                        <Button
+                          variant="secondary"
+                          size="xs"
+                          disabled={loadingJobRows || historyDetailPage + 1 >= detailTotalPages}
+                          onClick={() => handleOpenHistoryJob(selectedHistoryJob, historyDetailPage + 1)}
+                        >
+                          Berikutnya
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+                </Card>
               </div>
-            </Card>
-          )}
+            );
+          })()}
         </div>
       )}
     </div>

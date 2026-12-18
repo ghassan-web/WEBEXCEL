@@ -7402,51 +7402,86 @@ def delete_activity_log_file(
     table = _target_table(job.tipe_data or "")
     detected = _detect_file_name(job.file_name or "")
     deleted = 0
-    if detected:
-        try:
-            deleted = db.execute(
-                text(
-                    f"DELETE FROM {_qualified_master_table(table)} "
-                    "WHERE file_name = :fn AND month = :m AND year = :y"
-                ),
-                {"fn": detected, "m": job.bulan, "y": job.tahun},
-            ).rowcount or 0
-        except Exception as e:
-            logger.warning("Could not delete from %s: %s", table, e)
-
-    try:
-        db.query(ScannedSchema).filter(ScannedSchema.job_id == job_id).delete(synchronize_session=False)
-        batch_ids = db.execute(
+    if detected and _optional_table_exists(db, table, schema=MASTER_SCHEMA):
+        deleted = db.execute(
             text(
-                f"SELECT batch_id FROM {webos_table('upload_batch')} "
-                "WHERE uploaded_by = :session_id AND file_name = :file_name "
-                "AND reporting_month = :month AND reporting_year = :year"
+                f"DELETE FROM {_qualified_master_table(table)} "
+                "WHERE file_name = :fn AND month = :m AND year = :y"
             ),
-            {
-                "session_id": session_id,
-                "file_name": job.file_name,
-                "month": int(job.bulan),
-                "year": int(job.tahun),
-            },
+            {"fn": detected, "m": job.bulan, "y": job.tahun},
+        ).rowcount or 0
+
+    if _optional_table_exists(db, "master_scanned_schemas"):
+        db.query(ScannedSchema).filter(ScannedSchema.job_id == job_id).delete(synchronize_session=False)
+
+    batch_rows = db.execute(
+        text(
+            f"SELECT batch_id, cedant_code, dataset_type FROM {webos_table('upload_batch')} "
+            "WHERE uploaded_by = :session_id AND file_name = :file_name "
+            "AND reporting_month = :month AND reporting_year = :year"
+        ),
+        {
+            "session_id": session_id,
+            "file_name": job.file_name,
+            "month": int(job.bulan),
+            "year": int(job.tahun),
+        },
+    ).mappings().all()
+    if batch_rows:
+        batch_ids = [int(b["batch_id"]) for b in batch_rows]
+        table_ids = db.execute(
+            text(
+                f"SELECT table_id FROM {webos_table('upload_table')} "
+                "WHERE batch_id = ANY(:batch_ids)"
+            ),
+            {"batch_ids": batch_ids},
         ).scalars().all()
-        if batch_ids:
-            table_ids = db.execute(
-                text(
-                    f"SELECT table_id FROM {webos_table('upload_table')} "
-                    "WHERE batch_id = ANY(:batch_ids)"
-                ),
-                {"batch_ids": [int(batch_id) for batch_id in batch_ids]},
-            ).scalars().all()
-            if table_ids:
-                db.execute(
+        if table_ids:
+            int_table_ids = [int(t) for t in table_ids]
+            for archive_table_id in sorted(int_table_ids):
+                detach_header_archive(db, archive_table_id)
+            preparer = text_identifier_preparer(db)
+            seen_result_tables: set[str] = set()
+            for b in batch_rows:
+                short_name = db.execute(
                     text(
-                        f"DELETE FROM {webos_table('raw_rows')} "
-                        "WHERE table_id = ANY(:table_ids)"
+                        f"SELECT cedant_short_name FROM {webos_table('oscedant_code')} "
+                        "WHERE cedant_code = :code"
                     ),
-                    {"table_ids": [int(table_id) for table_id in table_ids]},
+                    {"code": b["cedant_code"]},
+                ).scalar_one_or_none()
+                if not short_name:
+                    continue
+                res_table = (
+                    infopack_result_table_name(short_name)
+                    if str(b.get("dataset_type") or "").strip().upper() == "INFOPACK"
+                    else result_table_name(short_name)
                 )
-    except Exception as e:
-        logger.warning("Could not delete upload archive for job %s: %s", job_id, e)
+                if res_table in seen_result_tables:
+                    continue
+                seen_result_tables.add(res_table)
+                if _optional_table_exists(db, res_table, schema=RESULT_SCHEMA):
+                    quoted_res = f"{preparer.quote_schema(RESULT_SCHEMA)}.{preparer.quote(res_table)}"
+                    deleted += db.execute(
+                        text(f"DELETE FROM {quoted_res} WHERE upload_table_id = ANY(:table_ids)"),
+                        {"table_ids": int_table_ids},
+                    ).rowcount or 0
+            db.execute(
+                text(f"DELETE FROM {webos_table('raw_rows')} WHERE table_id = ANY(:table_ids)"),
+                {"table_ids": int_table_ids},
+            )
+            db.execute(
+                text(f"DELETE FROM {webos_table('header_library')} WHERE table_id = ANY(:table_ids)"),
+                {"table_ids": int_table_ids},
+            )
+            db.execute(
+                text(f"DELETE FROM {webos_table('upload_table')} WHERE batch_id = ANY(:batch_ids)"),
+                {"batch_ids": batch_ids},
+            )
+        db.execute(
+            text(f"DELETE FROM {webos_table('upload_batch')} WHERE batch_id = ANY(:batch_ids)"),
+            {"batch_ids": batch_ids},
+        )
 
     db.delete(job)
     db.commit()

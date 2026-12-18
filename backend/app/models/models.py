@@ -104,7 +104,7 @@ class ComparisonJob(Base):
     session_id      = Column(String(36),  nullable=True, index=True)
     bulan           = Column(String(2),   nullable=False)
     tahun           = Column(String(4),   nullable=False)
-    tipe_data       = Column(String(50),  nullable=False)
+    tipe_data       = Column(String(255), nullable=False)
     primary_key_col = Column(String(255), nullable=False)
     file_a_name     = Column(String(255), nullable=False)
     file_b_name     = Column(String(255), nullable=False)
@@ -118,6 +118,7 @@ class ComparisonJob(Base):
     total_only_in_b = Column(Integer,     nullable=True)
     total_changed   = Column(Integer,     nullable=True)
     error_message   = Column(Text,        nullable=True)
+    summary_json    = Column(Text,        nullable=True)
     created_at      = Column(DateTime(timezone=True), server_default=func.now())
 
 

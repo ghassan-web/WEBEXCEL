@@ -1,0 +1,44 @@
+# Environment & Secrets (keep .env.example only)
+.env
+.env.*
+*.env
+*.local
+!.env.example
+
+# Keys & Credentials
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+credentials*.json
+secrets/
+
+# Dependencies & Build Output
+node_modules/
+dist/
+dist-ssr/
+build/
+.vite/
+.cache/
+coverage/
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?

@@ -1,3 +1,4 @@
+import ReconciliationSummary from "../components/ReconciliationSummary";
 import SearchableCodeSelect from "../components/SearchableCodeSelect";
 import { useColumnMappings } from "../hooks/useColumnMappings";
 import OSCedantMatchTable from "../components/OSCedantMatchTable";
@@ -385,7 +386,7 @@ export default function OSCLNPage() {
     }
   };
 
-  useEffect(() => {setPreviewData(null);}, [pov, reportingMonth, reportingYear, cedantFilter, matchFields, infopackType]);
+  useEffect(() => {setPreviewData(null);}, [pov, reportingMonth, reportingYear, cedantFilter, matchFields, infopackType, internalBasis, selectedTable]);
 
   /* ── Filtered Preview Rows ── */
   const filteredPreviewRows = useMemo(() => {
@@ -899,6 +900,7 @@ export default function OSCLNPage() {
           {/* ── KPI Summary & Result Table (after Bandingkan Data) ── */}
           {previewData && (
             <>
+              {fieldMatching ? <ReconciliationSummary summary={previewData.summary} formatAmount={fmtCurrency} /> : (
               <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
                 <MetricTile
                   label={fieldMatching ? "Pasangan MATCHING" : "Total Matched (ADA)"}
@@ -930,6 +932,7 @@ export default function OSCLNPage() {
                   accent={previewData.summary.total_variance === 0 ? "valid" : "danger"}
                 />
               </div>
+              )}
 
               <Card className="overflow-hidden">
                 <div className="p-4 border-b border-[var(--color-line)] flex flex-wrap items-center justify-between gap-3">

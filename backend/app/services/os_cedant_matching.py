@@ -95,9 +95,10 @@ def reconcile(internal, external, fields, pov, *, class_aliases=None, limit=1000
     def convert(amount,rate):return amount*rate if amount is not None and rate is not None else None
     def numeric(value):return float(value) if value is not None else None
     def display(r,f):return r.get(f) if r else None
-    seen_i=set();seen_e=set();results=[];timestamp=datetime.now(timezone.utc).isoformat()
+    seen_i=set();seen_e=set();matched_i=set();matched_e=set();results=[];timestamp=datetime.now(timezone.utc).isoformat()
     exact=diff=unmatched=matched=unvalued=0
     total_delta=Decimal(0);total_delta_idr=Decimal(0);raw_complete=idr_complete=True
+    matched_delta_idr=Decimal(0);matched_idr_complete=True
     raw_currencies=set();matched_base=set()
     for b,record in enumerate(base):
         k=key(record);partners=other.get(k,[]) if k is not None else []
@@ -128,6 +129,9 @@ def reconcile(internal, external, fields, pov, *, class_aliases=None, limit=1000
             raw_currencies.update(c for c in (ic,ec) if c)
             ismatch=ir is not None and er is not None
             if ismatch:
+                matched_i.add(i);matched_e.add(e)
+                if delta_idr is None:matched_idr_complete=False
+                else:matched_delta_idr+=delta_idr
                 matched+=1;matched_base.add(b)
                 if comparable and ia is not None and ea is not None:
                     if ia==ea:exact+=1;status='matched_exact'
@@ -160,4 +164,5 @@ def reconcile(internal, external, fields, pov, *, class_aliases=None, limit=1000
             amounts.append(a)
         return numeric(sum(amounts,Decimal(0))) if idr or (len(currencies)<=1 and '' not in currencies) else None
     summary={'pov':pov,'pov_label':'Internal → OS Cedant' if base_internal else 'OS Cedant → Internal','dataset_type':'OS Cedant','total_internal_rows':len(internal),'total_cedant_rows':len(external),'total_base_keys':len(base),'matched_exact':exact,'matched_diff':diff,'matched_unvalued':unvalued,'total_matched':matched,'not_matched':unmatched,'match_rate_pct':round(100*len(matched_base)/len(base),2) if base else 0,'total_variance':numeric(total_delta) if raw_complete and len(raw_currencies)<=1 else None,'total_variance_idr':numeric(total_delta_idr) if idr_complete else None,'total_master_outstanding':total(internal,seen_i),'total_cedant_outstanding':total(external,seen_e),'total_master_outstanding_idr':total(internal,seen_i,True),'total_cedant_outstanding_idr':total(external,seen_e,True),'only_in_internal':sum(key(r) is None or key(r) not in ee for r in internal),'only_in_cedant':sum(key(r) is None or key(r) not in ii for r in external),'match_fields':fields,'aggregate_internal':False,'preview_limit':limit,'truncated':limit is not None and len(results)>limit}
+    summary['matched_totals'] = {'internal_idr':total(internal,matched_i,True),'cedant_idr':total(external,matched_e,True),'variance_idr':numeric(matched_delta_idr) if matched_idr_complete else None,'internal_rows':len(matched_i),'cedant_rows':len(matched_e)}
     return {'summary':summary,'base_columns':result_columns(pov),'total_rows':len(results),'rows':results[:limit] if limit is not None else results,'all_rows':results if limit is None else None}

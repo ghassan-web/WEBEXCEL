@@ -46,7 +46,9 @@ def reconcile_bases(internal, basis, reconcile):
         "selisih_idr": "total_variance_idr",
     }
     totals = {}
+    basis_summaries = {}
     for key, outcome in outcomes.items():
+        basis_summaries[key] = {name:outcome['summary'].get(name) for name in ('matched_exact','matched_diff','matched_unvalued','total_master_outstanding_idr','total_cedant_outstanding_idr','total_variance_idr','matched_totals')}
         # Match identity and row order depend only on the matching fields, not amounts.
         for target, source in zip(result["rows"], outcome["rows"], strict=True):
             for field in measures:
@@ -58,6 +60,6 @@ def reconcile_bases(internal, basis, reconcile):
         for alias in ([f"{field}_{key}" for key in keys] if field in measures else [field])
     ]
     result["summary"].update(
-        internal_basis=basis, primary_basis=keys[0], basis_totals=totals,
+        internal_basis=basis, primary_basis=keys[0], basis_totals=totals, basis_summaries=basis_summaries,
     )
     return result

@@ -83,7 +83,9 @@ def run_preview(db,fsi_db,payload,*,plan,internal_columns,fsi_schema,fsi_table,w
     if not periods:
         def compare_empty(rows):
             return reconcile(rows, external, fields, payload['pov'], limit=limit)
-        return reconcile_bases([], basis, compare_empty) if basis_requested else compare_empty([])
+        result = reconcile_bases([], basis, compare_empty) if basis_requested else compare_empty([])
+        result['summary'].update(result_table=plan['table_name'],cedant_code=code,cedant_name=name,scope_periods=[])
+        return result
     prep=text_identifier_preparer(fsi_db)
     # Bind every value; identifiers only come from database introspection.
     q=lambda c:prep.quote(c)
@@ -132,5 +134,5 @@ def run_preview(db,fsi_db,payload,*,plan,internal_columns,fsi_schema,fsi_table,w
     try:
         result = reconcile_bases(internal, basis, compare) if basis_requested else compare(internal)
     except ValueError as exc:raise HTTPException(status_code=422,detail=str(exc)) from exc
-    result['summary'].update(result_table=plan['table_name'],master_outstanding_col=basis if basis_requested else internal_columns['outstanding'],cedant_outstanding_col=plan['external']['outstanding'])
+    result['summary'].update(result_table=plan['table_name'],cedant_code=code,cedant_name=name,scope_periods=[{'year':y,'month':m} for y,m in periods],master_outstanding_col=basis if basis_requested else internal_columns['outstanding'],cedant_outstanding_col=plan['external']['outstanding'])
     return result

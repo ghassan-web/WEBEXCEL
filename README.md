@@ -1,46 +1,66 @@
-# OS Claim Hub
+# OS Claims Hub (Indonesia Re)
 
-Aplikasi web untuk mengelola data Master OS Claim Cedant dan Infopack, membandingkan file Excel, serta merekonsiliasi data Master dengan snapshot CSV OSCLN.
+Aplikasi web terintegrasi Portal Utama untuk mengelola ingest & mapping file Excel **OS Claim Cedant** dan **InfoPack**, konsolidasi **Master Data** (dengan fitur koreksi massal), serta **OSCLN Reconciliation** langsung terhadap data internal (`clickhouse.oscln` & `clickhouse.treaty`).
 
-## Status dan dokumentasi
+## Dokumentasi & Panduan
 
-Dokumentasi fitur yang sudah ada, alur data, progress implementasi, dan batas verifikasi saat ini tersedia di [docs/CURRENT_STATUS.md](docs/CURRENT_STATUS.md).
+- **Backend**: [backend/README.md](backend/README.md) | Struktur & Ignore: [backend/STRUCTURE.md](backend/STRUCTURE.md)
+- **Frontend**: [frontend/README.md](frontend/README.md) | Struktur & Ignore: [frontend/STRUCTURE.md](frontend/STRUCTURE.md)
+- **Arsitektur & Status**: [docs/CURRENT_STATUS.md](docs/CURRENT_STATUS.md)
+- **Skrip SQL `fsi_db`**:
+  - `backend/scripts/sql/01_preflight_audit_fsi_db.sql` (read-only audit)
+  - `backend/scripts/sql/02_init_webos_and_osc_fsi_db.sql` (idempoten `IF NOT EXISTS`)
+  - `backend/scripts/sql/03_sync_sequences_after_data_migration.sql` (sinkronisasi sequence)
 
 ## Teknologi
 
-- Frontend: React 18, Vite, Tailwind CSS
-- Backend: FastAPI, SQLAlchemy, pandas, openpyxl
-- Database: PostgreSQL
+- **Frontend**: React 18, React Router v6, Vite, Tailwind CSS, Heroicons
+- **Backend**: FastAPI, SQLAlchemy 2, PyJWT (RS256), bcrypt, pandas, openpyxl
+- **Database**: PostgreSQL (`fsi_db` single-DB di production; mendukung dual-DB `test_db` + `fsi_db` di development)
 
-## Menjalankan aplikasi secara lokal
+## Menjalankan Secara Lokal
 
-### Backend
+### 1. Backend
+1. Masuk ke folder `backend` dan install dependensi:
+   ```powershell
+   cd backend
+   pip install -r requirements.txt
+   ```
+2. Salin `backend/.env.example` menjadi `backend/.env`, lalu isi kredensial PostgreSQL per-variabel (`DB_HOST`, `DB_PORT`, `DB_DATABASE`, `DB_SCHEMA`, `RESULT_SCHEMA`, `DB_USERNAME`, `DB_PASSWORD`) serta kunci RSA (`PRIVATE_KEY`, `PUBLIC_KEY`, `REFRESH_PRIVATE_KEY`) dari Portal Utama.
+3. Jalankan server FastAPI:
+   ```powershell
+   uvicorn app.main:app --reload --port 8000
+   ```
+   Dokumentasi API tersedia di `http://localhost:8000/docs` dan health check di `http://localhost:8000/health`.
 
-1. Masuk ke folder `backend`, buat dan aktifkan virtual environment.
-2. Install dependensi: `pip install -r requirements.txt`.
-3. Konfigurasikan koneksi PostgreSQL melalui `DATABASE_URL`, atau variabel `DB_HOST`, `DB_PORT`, `DB_DATABASE`, `DB_USERNAME`, `DB_PASSWORD`, dan opsional `DB_SCHEMA`.
-4. Jalankan `uvicorn app.main:app --reload --port 8000`.
+### 2. Frontend
+1. Masuk ke folder `frontend` dan install dependensi:
+   ```powershell
+   cd frontend
+   npm install
+   ```
+2. Salin `frontend/.env.example` menjadi `frontend/.env` dan sesuaikan `VITE_API_BASE_RU_CLAIMS_URL` serta `VITE_MODULE_URL`.
+3. Jalankan dev server:
+   ```powershell
+   npm run dev
+   ```
+   Frontend berjalan di `http://localhost:3000`.
 
-Dokumentasi API tersedia di `http://localhost:8000/docs`. Backend tidak membuat atau mengubah tabel saat startup; semua tabel Master dan upload harus sudah tersedia pada database yang dikonfigurasi.
+## Ringkasan Deploy ke `fsi_db` (SQL-Only, Tanpa Alembic)
 
-Untuk file KB INS tertentu, pembacaan workbook terenkripsi memerlukan variabel `EXCEL_PASSWORD`.
+1. Jalankan `backend/scripts/sql/01_preflight_audit_fsi_db.sql` di `fsi_db` (read-only) untuk mengecek tabel yang sudah ada vs kurang.
+2. Jalankan `backend/scripts/sql/02_init_webos_and_osc_fsi_db.sql` di `fsi_db` untuk membuat tabel `public.webos_*` dan `public.osc_*` yang belum ada (aman, tidak menyentuh `public.users`, `public.ru_*`, maupun `clickhouse.*`).
+3. Jika menyalin data master/upload dari `test_db`, jalankan `backend/scripts/sql/03_sync_sequences_after_data_migration.sql` setelah restore.
+4. Pada `backend/.env` production: isi blok `DB_*` ke `fsi_db`, hapus/comment `FSI_DB_DATABASE`, set `AUTH_COOKIE_SECURE=true`, dan isi `FRONTEND_ORIGINS` dengan origin HTTPS production.
+5. Build frontend (`npm run build`) dan jalankan backend (`uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 2`).
 
-### Frontend
+## Navigasi Utama
 
-1. Masuk ke folder `frontend`.
-2. Install dependensi: `npm install`.
-3. Jalankan `npm run dev`.
-
-Frontend tersedia di `http://localhost:3000`. Secara default, permintaan API diarahkan ke backend `http://localhost:8000`; URL dapat diubah menggunakan `VITE_API_URL`.
-
-## Navigasi fitur
-
-- **Overview**: ringkasan job terbaru dan pintasan fitur.
-- **Upload Data**: upload Excel OS Cedant atau Infopack ke Master.
-- **Mapping Rules**: melihat referensi mapping kolom dari database.
-- **Master Data**: melihat data Master.
-- **OSCLN Reconciliation**: upload CSV snapshot dan cocokkan dengan Master.
-- **Activity Log**: melihat job dan hasil perbandingan.
-- **Library**: melihat riwayat upload Master dan menghapus entry library.
-
-Detail endpoint dan perilaku tiap alur ada di [dokumentasi kondisi saat ini](docs/CURRENT_STATUS.md).
+- **Overview (`/overview`)**: ringkasan aktivitas upload & matching terbaru.
+- **Upload Data (`/upload`)**: upload multi-sheet OS Cedant & InfoPack, preview header/data, auto-mapping, dan review per sheet.
+- **Mapping Rules (`/mapping`)**: manajemen versi aturan pemetaan kolom per cedant & dataset.
+- **Master Data (`/master`)**: eksplorasi tabel hasil per cedant, filter, koreksi data massal/per-baris, dan export Excel.
+- **OSCLN Reconciliation (`/oscln`)**: pencocokan 4 POV (OS Cedant & InfoPack) terhadap `clickhouse.oscln` & `clickhouse.treaty`, basis `Net`/`Our Loss`/`Keduanya`, simpan hasil (**Update Data Matching**), riwayat per POV, dan download laporan Excel 4 sheet.
+- **Activity Log (`/registry`)**: riwayat file upload, arsip header, lanjutkan review sheet tertunda, dan hapus file.
+- **User Management (`/users`, khusus `ADMIN`)**: manajemen pengguna & RBAC (`ADMIN`/`USER`) terhubung ke `public.users`.
+- **User Guide (`/guide`)**: panduan operasional alur kerja aplikasi.

@@ -1,96 +1,84 @@
-# Kondisi dan Progress OS Claim Hub
+# Status Arsitektur & Dokumentasi OS Claims Hub
 
-**Diperbarui:** 
-**Dasar dokumentasi:** pemeriksaan source code di repository. Status ini menjelaskan implementasi yang terlihat di kode, bukan bukti bahwa aplikasi sudah berjalan atau dirilis di lingkungan tertentu.
+**Diperbarui:** Desember 2026
+**Target Database Production:** PostgreSQL Single-DB `fsi_db` (mendukung Dual-DB `test_db` + `fsi_db` untuk development)
 
-## Ringkasan
+---
 
-Repository ini berisi aplikasi web OS Claim Hub. Fungsinya sudah lebih luas daripada komparasi dua workbook: ada ingest file Excel ke Master, komparasi dua file, dan rekonsiliasi data Master dengan snapshot CSV OSCLN. Frontend menyediakan halaman Overview, Upload Data, Mapping Rules, Master Data, OSCLN Reconciliation, Activity Log, dan Library.
+## 1. Ringkasan Aplikasi
 
-Secara implementasi, alur-alur inti tersebut telah memiliki UI dan endpoint backend. Belum ada hasil validasi runtime atau deployment yang dapat dipastikan dari pemeriksaan source ini. Karena itu, progress di bawah berarti fitur tersedia di kode; bukan berarti sudah diuji menyeluruh dengan database dan file produksi.
+**OS Claims Hub** adalah modul web terintegrasi Portal Utama Indonesia Re untuk:
+1. Ingest & pemetaan workbook Excel **OS Claim Cedant** dan **InfoPack** (multi-sheet, dukungan file ber-password, preview header & rentang data).
+2. Pengelolaan versi **Mapping Rules** per cedant & dataset.
+3. Konsolidasi & koreksi **Master Data** (beserta audit trail koreksi dan export Excel).
+4. **OSCLN Reconciliation**: pencocokan langsung terhadap `clickhouse.oscln` dan `clickhouse.treaty` untuk 4 POV (`Internal -> OS Cedant`, `OS Cedant -> Internal`, `Internal -> InfoPack`, `InfoPack -> Internal`) dengan basis `Net`, `Our Loss`, atau `Keduanya`, penyimpanan hasil (**Update Data Matching**), riwayat per POV, dan unduhan laporan Excel 4 sheet.
+5. Autentikasi **RS256 JWT + HttpOnly Cookie**, handoff token Portal Utama (`/?token=...`), dan **RBAC (`ADMIN` / `USER`)** berbasis `public.users`.
 
-## Fitur yang sudah diimplementasikan
+---
 
-### 1. Upload Excel ke Master
+## 2. Autentikasi, Keamanan & RBAC
 
-- Menerima workbook `.xlsx`, `.xls`, `.xlsm`, dan `.xlsb` dengan batas ukuran 50 MB.
-- Membaca sheet yang dipilih, mendukung deteksi header, dan memproses variasi struktur file.
-- Memetakan nilai ke tabel Master OS Cedant atau Infopack dengan mapping dari database bila tersedia, dan pola fallback untuk data Cedant.
-- Menghapus duplikat berdasarkan Primary Key yang dipilih di dalam file (kemunculan pertama dipertahankan).
-- Untuk OS Cedant di tabel utama dan tabel hasil per cedant, upload dengan cedant, bulan, dan tahun yang sama mengganti seluruh data periode cedant tersebut: data lama dihapus lalu data upload baru disimpan. Periode yang berbeda ditambahkan tanpa menghapus periode lama. Pada batch multi-sheet, penggantian dilakukan sekali saat sheet pertama dikonfirmasi; sheet lain dalam batch yang sama ikut disimpan tanpa menghapus ulang data periode. Baris tanpa `doc_no` tetap disimpan jika memiliki data mapped, sementara baris yang seluruh field mapped-nya kosong dilewati dan tidak ditampilkan di Master. Infopack menghindari pengulangan berdasarkan cedant, nama file, periode, sheet, dan nomor baris Excel.
-- Alur Infopack memakai field sumber kolom dari `master_field` dan Mapping Rules per cedant/dataset. Karena tabel mapping WEBOS tidak memiliki kolom scope sheet/file, rules berlaku untuk semua sheet dengan header yang cocok. Field wajibnya Loss Ref, DOL, Gross, dan minimal salah satu Surplus Outstanding atau QS Outstanding. Class Code (COB) dipetakan dari kolom master bila header/rule yang cocok tersedia; jika tidak ada kolom sumbernya, Class Code opsional dan tidak menghalangi penyimpanan. Policy Number serta tanggal polis juga opsional. Header dan nilai asli Excel tetap diarsipkan tanpa rename. Skema tabel Master Infopack tidak diubah; field yang belum tersedia di tabel normalized (termasuk Loss Ref dan Surplus/QS Outstanding) tetap ada di `webos_raw_rows` sebagai satu record per sel, dan field hasil mapping ditulis ke tabel hasil Infopack per cedant.
-- Alur upload workbook mencatat satu batch dan setiap sheet ke `upload_table`, termasuk sheet kosong/tanpa header sebagai `skipped`. Sheet dengan mapping wajib yang tersedia dan cocok dengan header akan dikonfirmasi serta diproses otomatis. Pada InfoPack, jika header dari Mapping Rules tidak ada di sheet, pola header umum juga dicoba; hanya sheet dengan seluruh field wajib yang terpetakan dan valid yang diproses otomatis, sedangkan sheet lain tetap `needs_review` untuk pemetaan manual atau ditandai `skipped` bila tidak dipakai. `ready` dan `skipped` dianggap selesai untuk batch. Endpointnya meliputi `POST /api/master/prepare`, `GET /api/master/tables/{table_id}/mapping`, `POST /api/master/tables/{table_id}/confirm`, dan `POST /api/master/tables/{table_id}/skip`.
-- Daftar cedant dan aturan mapping di frontend hanya berasal dari `/api/master/mappings`; profil statis di `services/mappingData.js` telah dihapus agar kode cedant yang tidak ada di database tidak ditawarkan. Jika database tidak tersedia, UI menampilkan status kegagalan dan tidak memakai fallback statis.
-- Point 2: `upload_batch.uploaded_at` memakai default timestamp DB. `upload_table` terhubung ke batch; `header_library` terhubung ke sheet; nilai asli disimpan di `webos_raw_rows` sebagai satu record per sel (`table_id`, `cedant_code`, `row_number`, `source_column_index`, `cell_value`, `cell_type`). `row_number` dimulai dari 1 pada record data pertama setelah header dan dihitung relatif terhadap baris data pertama dalam sheet; setiap sheet memulai hitungan baru. Header dicari melalui pasangan `table_id` dan `source_column_index`. Penyiapan sheet/header/raw di satu upload dibatalkan bersama bila gagal, lalu batch/job ditandai error; konfirmasi mapping dan penulisan hasil berada dalam transaksi terpisah yang rollback bersama bila gagal. Mapping upload disimpan dalam kolom SQL biasa pada tabel mapping WEBOS; aplikasi tidak membaca atau menulis kolom JSONB `applied_mapping` dan `argument`.
-- Tabel utama `rekonsiliasi.master_os_cedant_web` tidak memiliki kolom `batch_id`/`table_id`; provenance batch/table disimpan di tabel upload dan tabel hasil. Untuk hasil OS Cedant, tabel berada di schema `hasil_rekonsiliasi`, satu per `cedant_short_name`, dengan kolom tujuan tetap mengikuti header dari mapping pertama per field. Header Excel dari mapping berikutnya tetap dipakai untuk membaca sumber, tetapi nilainya masuk ke kolom tujuan pertama tersebut; upload tidak menambah kolom baru pada tabel hasil yang sudah ada. Jika kolom tujuan pertama tidak tersedia, konfirmasi gagal dengan pesan yang jelas. Tabel hasil yang belum ada dibuat dari header mapping pertama; metadata sumber tetap disimpan dan seluruh header asli tetap tersedia di arsip raw per-cell. Pembuatan tabel/kolom hasil dan penyimpanan hasil berada dalam transaksi yang sama, sehingga rollback membatalkan perubahan bila proses gagal. Unique `(upload_table_id, excel_row_number)` membuat pemrosesan ulang sheet yang sama idempotent. Skrip `backend/scripts/provision_upload_point2_3.py` menyediakan audit read-only (`python backend\scripts\provision_upload_point2_3.py --check`) dan provisioning berulang eksplisit (`--apply`) untuk environment lain. Keduanya tidak menyentuh DDL tabel Master inti. Cakupan tabel hasil Infopack ditunda.
-- Pada OS Cedant, baris dengan Loss Ref kosong tetap dapat masuk ke hasil bila memiliki nilai mapped valid lain. Baris tanpa nilai hasil mapped yang valid dilewati dari tabel hasil, tetapi sel-selnya tetap tersimpan di arsip raw per-cell.
-- `header_library` menyimpan satu baris per kolom sumber: `source_column_index` adalah posisi asli pada sheet, sedangkan `column_index` adalah index kanonis per pasangan cedant/dataset dan nama header. Header yang sama memakai index yang sama lintas sheet/upload; header berbeda mendapat index berbeda. Cedant berbeda memulai urutan index dari 1; dataset berbeda juga memiliki urutan terpisah. Constraint unik berlaku untuk `(table_id, source_column_index)` agar posisi sumber tetap unik per sheet. Jalankan `python backend\migrate_header_library_indexes.py` sebelum menggunakan skema ini; migrasi mempertahankan `source_column_index` yang sudah ada, mengisi nilai NULL dari `column_index` lama per sheet, lalu membangun ulang index kanonis. Endpoint `GET /api/master/activity-log/headers` menampilkan kedua index.
-- Point 3 OS Cedant: pemilihan versi membandingkan seluruh pasangan field-sumber/header yang bersumber dari kolom, lintas sheet untuk cedant yang sama. Mapping identik menggunakan versi yang sudah ada; mapping berbeda mendapat versi baru. Penguncian transaksi mencegah dua konfirmasi bersamaan membuat versi yang sama. Arsip header tetap membedakan posisi kolom, termasuk nama header yang berulang antar upload/sheet.
-- Jalankan `python backend\scripts\provision_upload_point2_3.py --check` untuk audit read-only, atau `--apply` pada environment baru untuk menyediakan tabel/kolom hasil OS berdasarkan Mapping Rules aktif. Skrip menolak tipe/metadata yang tidak cocok dan tidak mengubah tabel Master inti. Aplikasi tidak menjalankan DDL saat startup.
-- Menyimpan status dan ringkasan upload ke `upload_jobs`.
-- Menyediakan endpoint untuk membaca data Master, melihat riwayat upload/library, menghapus entry library, dan mengekspor data.
-- Ada jalur khusus KB INS yang menggunakan sheet `2.11` dan memerlukan `EXCEL_PASSWORD` bila workbook terenkripsi.
+- **Mekanisme Sesi**: Cookie HttpOnly `indore_access` (path `/api`) dan `indore_refresh` (path `/api/auth`) bertanda tangan **RS256**, kompatibel penuh dengan Portal Utama Indonesia Re.
+- **Alur Masuk**:
+  - Login kredensial langsung (`POST /api/auth/login`) menggunakan username/email + password (`bcrypt`).
+  - Token handoff Portal Utama (`/?token=...` -> `POST /api/auth/session`), dengan penghapusan otomatis query `?token=` dari address bar.
+  - Refresh otomatis saat `401` (`POST /api/auth/refresh`).
+- **Proteksi Keamanan**:
+  - Anti-CSRF middleware `protect_cookie_requests` di `backend/app/main.py` memvalidasi header `Origin` terhadap `FRONTEND_ORIGINS` untuk seluruh request mutasi (`POST`/`PUT`/`PATCH`/`DELETE`).
+  - Header keamanan (`X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, `Referrer-Policy`).
+  - RBAC: endpoint `/api/auth/list`, `/api/auth/register`, dan `PUT /api/auth/{user_id}` dibatasi khusus role `ADMIN` (`require_admin`); menu **User Management** (`/users`) dilindungi `AdminRoute`.
 
-Endpoint utama berada di `/api/master`: `mappings`, `inspect`, `prepare`, `tables/{table_id}/mapping`, `tables/{table_id}/confirm`, `tables/{table_id}/skip`, `upload` (kompatibilitas), `data`, `jobs`, `activity-log/files`, `activity-log/files/{job_id}`, `activity-log/headers`, dan `export`. Endpoint lama `library`, `library/{job_id}`, dan `header-library` tetap tersedia sebagai alias kompatibilitas.
+---
 
-### 2. Perbandingan Excel
+## 3. Arsitektur Database (`fsi_db`)
 
-- Mengunggah dua workbook Excel, memilih sheet dan kolom Primary Key.
-- Mendukung primary key gabungan dengan format nama kolom dipisahkan `|`, misalnya `DOL|COB`.
-- Membandingkan berdasarkan key, lalu mengklasifikasikan baris sebagai `matched`, `changed`, `only_in_a`, atau `only_in_b`.
-- Menyimpan metadata job dan hasil per baris, menyediakan pagination/filter hasil, riwayat, serta unduhan laporan Excel.
-- Jika terdapat key duplikat di masing-masing file, implementasi perbandingan menggunakan kemunculan pertama.
+### A. Tabel Existing / Shared di `fsi_db` (Tidak Dibuat Ulang)
+- `public.users`: shared dengan Portal Utama (12 kolom ORM standar).
+- `clickhouse.oscln`: sumber OSCLN internal (read-only).
+- `clickhouse.treaty`: sumber share & tipe treaty untuk InfoPack matching (read-only).
+- `public.ru_*` & `public.alembic_version`: milik modul `indonesiareETL` (tidak pernah disentuh).
 
-Endpoint utama berada di `/api/compare`: `sheets`, `upload`, `jobs`, `jobs/{job_id}`, `jobs/{job_id}/results`, dan `jobs/{job_id}/download`. Batas upload per file adalah 50 MB.
+### B. Tabel Core OS Claims (`public.webos_*`, 11 Tabel)
+1. `public.webos_master_oscedant_code`: master kode, nama, dan short name cedant.
+2. `public.webos_master_class_code`: master Class of Business (COB).
+3. `public.webos_master_field`: katalog field target `OS CEDANT` dan `INFOPACK`.
+4. `public.webos_master_mapping_column_cedant`: riwayat versi mapping kolom OS Cedant.
+5. `public.webos_master_mapping_column_infopack`: riwayat versi mapping kolom InfoPack.
+6. `public.webos_upload_batch`: metadata batch upload per file & periode (`treaty_type`, `storage_path`, `file_hash`).
+7. `public.webos_upload_table`: status & batas header per sheet (`header_start_row`, `header_end_row`, `header_review_required`, `header_source_table_id`).
+8. `public.webos_header_library`: arsip header asli (`source_column_index`) dan index kanonis (`column_index`), unique pada `(table_id, source_column_index)`.
+9. `public.webos_raw_rows`: arsip nilai sel mentah per sheet.
+10. `public.webos_upload_data_range`: rentang baris data terpilih per sheet.
+11. `public.webos_data_correction`: audit log koreksi data Master.
 
-### 3. Rekonsiliasi OSCLN
+### C. Tabel App Jobs & Matching (`public.osc_*`, 5 Tabel)
+1. `public.osc_upload_jobs`: log riwayat upload untuk Overview & Activity Log.
+2. `public.osc_comparison_jobs`: metadata job komparasi & hasil **Update Data Matching** (`tipe_data VARCHAR(255)`, `summary_json TEXT`).
+3. `public.osc_comparison_results`: detail baris hasil matching/komparasi.
+4. `public.osc_oscln_snapshots` & `public.osc_oscln_rows`: tabel kompatibilitas snapshot CSV OSCLN.
 
-- Menerima CSV snapshot dengan batas ukuran 15 MB, memvalidasi dan menyimpan baris serta metadata snapshot.
-- Memilih snapshot dan jenis data Master, kemudian menghasilkan job rekonsiliasi.
-- Membandingkan keberadaan Primary Key: key di kedua sumber menjadi `matched`, key hanya di Master menjadi `only_in_a`, dan key hanya di snapshot OSCLN menjadi `only_in_b`.
-- Hasil rekonsiliasi disimpan sebagai job/result komparasi sehingga dapat ditampilkan melalui halaman OSCLN dan riwayat.
-- Snapshot dapat dilihat dan dihapus melalui endpoint `/api/oscln/snapshots`.
+### D. Tabel Dinamis Per-Cedant (`public.webos_claim_*`)
+- `public.webos_claim_cedant_<slug>` dan `public.webos_claim_infopack_<slug>` dibuat otomatis saat konfirmasi upload sheet dengan constraint unik `(upload_table_id, excel_row_number)`.
 
-**Catatan semantik:** rekonsiliasi OSCLN saat ini hanya mencocokkan key; nilai kolom lain tidak dibandingkan. Karena itu hasilnya tidak mengidentifikasi perubahan nilai antar-sumber. Label UI `INVALID_KEY` adalah label untuk `only_in_b` (key yang ada di OSCLN tetapi tidak ditemukan di Master), bukan validasi format key. Rekonsiliasi juga tidak menghasilkan kategori `changed`.
+---
 
-Endpoint utama berada di `/api/oscln`: `snapshots`, `upload`, `reconcile`, dan `snapshots/{snapshot_id}` (DELETE).
+## 4. Ringkasan Endpoint Backend
 
-### 4. Frontend dan identitas sesi
-
-- Frontend menggunakan React/Vite dan menyediakan halaman untuk seluruh alur di atas.
-- ID sesi UUID dibuat dan disimpan di `localStorage`, kemudian dikirim sebagai header `X-Session-ID` pada sebagian besar permintaan.
-- Backend memvalidasi format UUID v4. Riwayat job komparasi, upload, dan snapshot difilter berdasarkan ID sesi.
-- ID sesi ini merupakan pengelompokan data sisi aplikasi, bukan autentikasi pengguna. Kode yang diperiksa tidak menunjukkan login atau manajemen akun.
-
-## Arsitektur data dan dependensi
-
-- Backend: FastAPI dengan SQLAlchemy; entry point berada di `backend/app/main.py`.
-- Endpoint `GET /health` menjalankan `SELECT 1` ke PostgreSQL yang dikonfigurasi dan hanya melaporkan `healthy` jika query berhasil; jika gagal, endpoint mengembalikan HTTP 503 tanpa membocorkan detail koneksi.
-- Logika workbook/CSV, komparasi, dan pembuatan laporan berada di `backend/app/services/excel_service.py`.
-- Database dikonfigurasi untuk PostgreSQL melalui `DATABASE_URL` atau variabel `DB_*`; `DB_SCHEMA` hanya mengatur search path untuk query yang tidak berkualifikasi schema. Query upload dan tabel Master yang dibahas di atas menyebut schema `rekonsiliasi` secara eksplisit.
-- Model aplikasi meliputi `upload_jobs`, `comparison_jobs`, `comparison_results`, `oscln_snapshots`, dan `oscln_rows`, selain model tabel Master.
-- Mapping OS Cedant disimpan di `rekonsiliasi.master_mapping_column`, sedangkan mapping Infopack disimpan di `rekonsiliasi.master_mapping_column_infopack`; keduanya memakai katalog `rekonsiliasi.master_field`. Metadata upload memakai `rekonsiliasi.upload_batch`, `rekonsiliasi.upload_table`, dan `rekonsiliasi.header_library`. Kode model/query Master secara eksplisit menargetkan schema `rekonsiliasi`; tabel-tabel tersebut tidak dibuat atau diubah oleh aplikasi.
-- Frontend memakai `VITE_API_URL` jika disediakan; jika tidak, API diarahkan ke `http://localhost:8000`. Server development Vite menggunakan port 3000.
-
-## Progress saat dokumentasi dibuat
-
-| Area | Kondisi berdasarkan source |
+| Prefix | Endpoint Utama |
 |---|---|
-| UI navigasi dan halaman utama | Sudah ada |
-| Upload dan append data Master | Sudah ada |
-| Mapping kolom berbasis database | Sudah ada |
-| Komparasi file Excel dan unduh laporan | Sudah ada |
-| Upload snapshot CSV dan rekonsiliasi OSCLN | Sudah ada |
-| Penyimpanan riwayat dan hasil ke PostgreSQL | Sudah diimplementasikan |
-| Panduan kondisi/progress proyek | Didokumentasikan di file ini dan ditautkan dari README |
-| Build/lint/test dan pengujian integrasi database | Belum diverifikasi dalam pemeriksaan ini |
-| Deployment atau status layanan produksi | Tidak diketahui dari source repository |
+| `/health`, `/` | Health check koneksi database utama & `fsi_db` |
+| `/api/auth` | `POST /login`, `/session`, `/logout`, `/refresh`; `GET/PUT /profile`; `GET /me`; Admin: `GET /list`, `POST /register`, `PUT /{user_id}` |
+| `/api/master` | `GET/POST /mappings`, `DELETE /mappings/{version}`, `POST /inspect`, `POST /prepare`, `GET /tables/{id}/mapping`, `POST /tables/{id}/confirm`, `POST /tables/{id}/skip`, `GET/POST /tables/{id}/header-preview`, `GET /data`, `GET /correction-classes`, `POST /data/correction-preview`, `POST /data/correction-apply`, `GET /jobs`, `GET/DELETE /activity-log/files`, `GET /activity-log/headers`, `GET /export` |
+| `/api/oscln` | `GET /sources`, `GET /matching/fields`, `POST /matching/preview`, `POST /matching/save`, `GET /matching/history`, plus endpoint snapshot CSV legacy |
+| `/api/compare` | `POST /sheets`, `POST /upload`, `GET /jobs`, `GET /jobs/{id}`, `GET /jobs/{id}/results`, `GET /jobs/{id}/download` (Excel 4 sheet untuk OSCLN Matching) |
 
-## Hal yang perlu diverifikasi berikutnya
+---
 
-1. Jalankan backend dengan konfigurasi PostgreSQL target, lalu pastikan tabel Master, mapping, dan hak akses database cocok dengan query yang digunakan.
-2. Jalankan frontend dan lakukan smoke test untuk upload, compare, rekonsiliasi, riwayat, dan ekspor menggunakan file representatif.
-3. Jalankan `npm run build` dan `npm run lint`, serta siapkan/ jalankan pengujian backend bila tersedia.
-4. Konfirmasi aturan bisnis yang masih tersirat, terutama deduplikasi Primary Key (kemunculan pertama yang dipertahankan), aturan matching OSCLN, dan arti label status bagi pengguna.
+## 5. Provisioning Database & Konfigurasi Single-DB `fsi_db`
 
-Pencarian nama berkas yang mengandung `test` tidak menemukan file yang cocok. Ini bukan bukti bahwa semua bentuk pengujian tidak ada. Tidak ada perubahan pada perilaku aplikasi yang dilakukan sebagai bagian dari pembaruan dokumentasi ini.
+Deploy ke `fsi_db` menggunakan **skrip SQL idempoten (tanpa perlu menjalankan Alembic)**:
+1. `backend/scripts/sql/01_preflight_audit_fsi_db.sql`: audit read-only keberadaan tabel & kolom.
+2. `backend/scripts/sql/02_init_webos_and_osc_fsi_db.sql`: inisiasi seluruh tabel `public.webos_*` dan `public.osc_*` secara aman (`IF NOT EXISTS`).
+3. `backend/scripts/sql/03_sync_sequences_after_data_migration.sql`: sinkronisasi sequence ID setelah menyalin data dari `test_db`.
+
+Konfigurasi `backend/.env` menggunakan format per-variabel (`DB_HOST`, `DB_PORT`, `DB_DATABASE`, `DB_SCHEMA`, `RESULT_SCHEMA`, `DB_USERNAME`, `DB_PASSWORD`). Untuk mode Single-DB `fsi_db`, cukup arahkan `DB_DATABASE=fsi_db` dan hapus/comment `FSI_DB_DATABASE` agar backend menggunakan 1 connection pool terpadu.

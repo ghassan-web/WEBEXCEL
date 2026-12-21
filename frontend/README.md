@@ -27,8 +27,8 @@ Detail lengkap struktur direktori, file wajib build/runtime, serta template `.do
    ```
 4. Sesuaikan nilai pada `.env`:
    ```env
-   VITE_API_BASE_RU_CLAIMS_URL=http://localhost:8000
-   VITE_MODULE_URL=
+   VITE_API_BASE_OS_CLAIMS_URL=http://localhost:8000
+   VITE_MODULE_URL=https://your-example.domain.com
    ```
 5. Jalankan development server:
    ```powershell
@@ -42,18 +42,18 @@ Seluruh variabel environment frontend harus menggunakan prefix `VITE_` dan dibac
 
 | Variabel | Wajib | Keterangan |
 |---|---|---|
-| `VITE_API_BASE_RU_CLAIMS_URL` | Ya | Base URL backend API (contoh lokal: `http://localhost:8000`, production: `https://<backend_domain>` atau kosongkan jika reverse proxy memakai domain yang sama untuk `/api`) |
-| `VITE_MODULE_URL` | Opsional | URL Portal Utama untuk tombol "Kembali ke Portal" dan tujuan redirect saat sesi berakhir/logout (contoh: `https://<portal_domain>`) |
+| `VITE_API_BASE_OS_CLAIMS_URL` | Ya | Base URL backend API (contoh lokal: `http://localhost:8000`, production: `https://<backend_domain>` atau kosongkan jika reverse proxy memakai domain yang sama untuk `/api`) |
+| `VITE_MODULE_URL` | Opsional | Parent module URL untuk tombol "Back to Portal" dan redirect saat sesi berakhir/logout (contoh: `https://<portal_domain>`) |
 
 ## 5. Panduan Deployment Production
 
 ### Langkah 1: Konfigurasi `.env` Production
 Buat atau perbarui `frontend/.env` di environment build sebelum menjalankan `npm run build`:
 ```env
-VITE_API_BASE_RU_CLAIMS_URL=https://<backend_domain>
+VITE_API_BASE_OS_CLAIMS_URL=https://<backend_domain>
 VITE_MODULE_URL=https://<portal_domain>
 ```
-Catatan: Jika frontend dan backend dilayani dari satu domain yang sama (misalnya reverse proxy meneruskan `/api` dan `/health` ke backend), set `VITE_API_BASE_RU_CLAIMS_URL` ke origin domain tersebut (atau gunakan proxy path yang konsisten dengan `FRONTEND_ORIGINS` di backend).
+Catatan: Jika frontend dan backend dilayani dari satu domain yang sama (misalnya reverse proxy meneruskan `/api` dan `/health` ke backend), set `VITE_API_BASE_OS_CLAIMS_URL` ke origin domain tersebut (atau gunakan proxy path yang konsisten dengan `FRONTEND_ORIGINS` di backend).
 
 ### Langkah 2: Build Bundle Statis
 ```bash

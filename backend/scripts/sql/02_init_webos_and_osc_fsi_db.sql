@@ -21,15 +21,15 @@ BEGIN;
 
 -- 1. Master daftar cedant
 CREATE TABLE IF NOT EXISTS public.webos_master_oscedant_code (
-    cedant_code        VARCHAR(50)  PRIMARY KEY,
-    cedant_name        VARCHAR(255) NOT NULL,
-    cedant_short_name  VARCHAR(100),
-    is_active          BOOLEAN      NOT NULL DEFAULT TRUE
+    cedant_code        TEXT PRIMARY KEY,
+    cedant_name        TEXT,
+    cedant_short_name  TEXT,
+    is_active          TEXT
 );
 
 ALTER TABLE public.webos_master_oscedant_code
-    ADD COLUMN IF NOT EXISTS cedant_short_name VARCHAR(100),
-    ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;
+    ADD COLUMN IF NOT EXISTS cedant_short_name TEXT,
+    ADD COLUMN IF NOT EXISTS is_active TEXT;
 
 -- 2. Master Class of Business (COB)
 CREATE TABLE IF NOT EXISTS public.webos_master_class_code (
@@ -54,34 +54,49 @@ CREATE TABLE IF NOT EXISTS public.webos_master_field (
 CREATE UNIQUE INDEX IF NOT EXISTS uq_webos_master_field_dataset_name
     ON public.webos_master_field (UPPER(BTRIM(dataset_type)), LOWER(BTRIM(field_name)));
 
--- Seed field standar secara idempoten (hanya insert jika belum ada)
-INSERT INTO public.webos_master_field (dataset_type, field_name, data_type, default_source)
-SELECT v.dataset_type, v.field_name, v.data_type, v.default_source
+-- Seed 27 field standar secara idempoten dengan field_id eksplisit
+-- (kompatibel meskipun kolom field_id di fsi_db belum memakai identity/sequence
+-- dan selaras 100% dengan referensi field_id pada tabel mapping)
+INSERT INTO public.webos_master_field (field_id, dataset_type, field_name, data_type, default_source)
+SELECT v.field_id, v.dataset_type, v.field_name, v.data_type, v.default_source
 FROM (
     VALUES
-        ('OS CEDANT', 'loss_ref',             'text',    'column'),
-        ('OS CEDANT', 'outstanding',          'numeric', 'column'),
-        ('OS CEDANT', 'dol',                  'date',    'column'),
-        ('OS CEDANT', 'currency',             'text',    'column'),
-        ('OS CEDANT', 'insured',              'text',    'column'),
-        ('OS CEDANT', 'class_code',           'text',    'column'),
-        ('INFOPACK',  'loss_ref',             'text',    'column'),
-        ('INFOPACK',  'class_code',           'text',    'column'),
-        ('INFOPACK',  'insured',              'text',    'column'),
-        ('INFOPACK',  'dol',                  'date',    'column'),
-        ('INFOPACK',  'gross',                'numeric', 'column'),
-        ('INFOPACK',  'surplus_outstanding',  'numeric', 'column'),
-        ('INFOPACK',  'qs_outstanding',       'numeric', 'column'),
-        ('INFOPACK',  'currency',             'text',    'column'),
-        ('INFOPACK',  'policy_number',        'text',    'column'),
-        ('INFOPACK',  'policy_comm_date',     'date',    'column'),
-        ('INFOPACK',  'policy_expiry_date',   'date',    'column')
-) AS v(dataset_type, field_name, data_type, default_source)
+        (1,  'OS CEDANT', 'cedant_code',         'text',    'form'),
+        (2,  'OS CEDANT', 'class_code',          'text',    'column'),
+        (3,  'OS CEDANT', 'loss_ref',            'text',    'column'),
+        (4,  'OS CEDANT', 'insured',             'text',    'column'),
+        (5,  'OS CEDANT', 'dol',                 'date',    'column'),
+        (6,  'OS CEDANT', 'outstanding',         'decimal', 'column'),
+        (7,  'OS CEDANT', 'currency',            'text',    'column'),
+        (8,  'OS CEDANT', 'month',               'integer', 'form'),
+        (9,  'OS CEDANT', 'year',                'integer', 'form'),
+        (10, 'OS CEDANT', 'file_name',           'text',    'file_metadata'),
+        (11, 'OS CEDANT', 'sheet_name',          'text',    'sheet_metadata'),
+        (12, 'INFOPACK',  'cedant_code',         'text',    'form'),
+        (13, 'INFOPACK',  'class_code',          'text',    'column'),
+        (14, 'INFOPACK',  'insured',             'text',    'column'),
+        (15, 'INFOPACK',  'loss_ref',            'text',    'column'),
+        (16, 'INFOPACK',  'gross',               'decimal', 'column'),
+        (17, 'INFOPACK',  'dol',                 'date',    'column'),
+        (18, 'INFOPACK',  'month',               'integer', 'form'),
+        (19, 'INFOPACK',  'year',                'integer', 'form'),
+        (20, 'INFOPACK',  'currency',            'text',    'column'),
+        (21, 'INFOPACK',  'policy_number',       'text',    'column'),
+        (22, 'INFOPACK',  'policy_comm_date',    'date',    'column'),
+        (23, 'INFOPACK',  'policy_expiry_date',  'date',    'column'),
+        (24, 'INFOPACK',  'surplus_outstanding', 'decimal', 'column'),
+        (25, 'INFOPACK',  'qs_outstanding',      'decimal', 'column'),
+        (26, 'INFOPACK',  'file_name',           'text',    'file_metadata'),
+        (27, 'INFOPACK',  'sheet_name',          'text',    'sheet_metadata')
+) AS v(field_id, dataset_type, field_name, data_type, default_source)
 WHERE NOT EXISTS (
     SELECT 1
     FROM public.webos_master_field f
-    WHERE UPPER(BTRIM(f.dataset_type)) = UPPER(BTRIM(v.dataset_type))
-      AND LOWER(BTRIM(f.field_name)) = LOWER(BTRIM(v.field_name))
+    WHERE f.field_id = v.field_id
+       OR (
+           UPPER(BTRIM(f.dataset_type)) = UPPER(BTRIM(v.dataset_type))
+           AND LOWER(BTRIM(f.field_name)) = LOWER(BTRIM(v.field_name))
+       )
 );
 
 -- 4. Mapping kolom versi per cedant (OS CEDANT)
@@ -191,7 +206,11 @@ CREATE TABLE IF NOT EXISTS public.webos_header_library (
 ALTER TABLE public.webos_header_library
     ADD COLUMN IF NOT EXISTS source_column_index INTEGER;
 
--- Pastikan constraint uq_header_library_source_column ada jika tabel sudah eksis sebelumnya
+-- Hapus constraint unik lama (table_id, column_index) jika masih tersisa,
+-- lalu pastikan constraint baru uq_header_library_source_column (table_id, source_column_index) ada
+ALTER TABLE public.webos_header_library
+    DROP CONSTRAINT IF EXISTS webos_header_library_table_id_column_index_key;
+
 DO $$
 BEGIN
     IF NOT EXISTS (
@@ -218,19 +237,16 @@ END $$;
 CREATE INDEX IF NOT EXISTS ix_webos_header_library_cedant_dataset
     ON public.webos_header_library (cedant_code, dataset_type, column_index);
 
--- 9. Staging sel mentah per sheet upload
+-- 9. Staging sel mentah per sheet upload (composite PK selaras dengan test_db)
 CREATE TABLE IF NOT EXISTS public.webos_raw_rows (
-    id                   BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
-    table_id             BIGINT      NOT NULL REFERENCES public.webos_upload_table(table_id),
-    cedant_code          VARCHAR(50) NOT NULL,
-    row_number           INTEGER     NOT NULL,
-    source_column_index  INTEGER     NOT NULL,
+    table_id             BIGINT  NOT NULL REFERENCES public.webos_upload_table(table_id),
+    cedant_code          TEXT    NOT NULL REFERENCES public.webos_master_oscedant_code(cedant_code),
+    row_number           INTEGER NOT NULL CHECK (row_number >= 1),
+    source_column_index  INTEGER NOT NULL CHECK (source_column_index >= 1),
     cell_value           TEXT,
-    cell_type            VARCHAR(30)
+    cell_type            TEXT    NOT NULL CHECK (cell_type IN ('text', 'number', 'date', 'boolean', 'blank', 'error')),
+    PRIMARY KEY (table_id, row_number, source_column_index)
 );
-
-CREATE INDEX IF NOT EXISTS ix_webos_raw_rows_table_row
-    ON public.webos_raw_rows (table_id, row_number, source_column_index);
 
 CREATE INDEX IF NOT EXISTS ix_webos_raw_rows_table_cedant
     ON public.webos_raw_rows (table_id, cedant_code);

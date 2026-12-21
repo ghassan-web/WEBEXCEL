@@ -11,6 +11,7 @@ import { mappingConfirmationPayload } from "../utils/sheetClassCode";
 import { redirectToModule } from "../utils/moduleNavigation";
 
 const BASE_URL = (
+  import.meta.env.VITE_API_BASE_OS_CLAIMS_URL?.trim() ||
   import.meta.env.VITE_API_BASE_RU_CLAIMS_URL?.trim() ||
   import.meta.env.VITE_API_URL?.trim() ||
   "http://localhost:8000"

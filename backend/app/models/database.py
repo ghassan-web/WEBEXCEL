@@ -1,6 +1,7 @@
 import os
 import re
 import time
+from pathlib import Path
 from urllib.parse import quote_plus
 
 import psycopg2
@@ -10,7 +11,11 @@ from sqlalchemy.engine import URL
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
 
-load_dotenv()
+_ENV_PATH = Path(__file__).resolve().parents[2] / ".env"
+if _ENV_PATH.exists():
+    load_dotenv(_ENV_PATH, override=True)
+else:
+    load_dotenv()
 
 
 def get_database_url() -> str:

@@ -23,7 +23,6 @@ BEGIN
                 ('public', 'webos_upload_batch',                    'batch_id'),
                 ('public', 'webos_upload_table',                    'table_id'),
                 ('public', 'webos_header_library',                  'header_id'),
-                ('public', 'webos_raw_rows',                        'id'),
                 ('public', 'webos_data_correction',                 'correction_id'),
                 ('public', 'osc_upload_jobs',                       'id'),
                 ('public', 'osc_comparison_jobs',                   'id'),

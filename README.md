@@ -39,7 +39,7 @@ Aplikasi web terintegrasi Portal Utama untuk mengelola ingest & mapping file Exc
    cd frontend
    npm install
    ```
-2. Salin `frontend/.env.example` menjadi `frontend/.env` dan sesuaikan `VITE_API_BASE_RU_CLAIMS_URL` serta `VITE_MODULE_URL`.
+2. Salin `frontend/.env.example` menjadi `frontend/.env` dan sesuaikan `VITE_API_BASE_OS_CLAIMS_URL` serta `VITE_MODULE_URL`.
 3. Jalankan dev server:
    ```powershell
    npm run dev

@@ -1,9 +1,12 @@
 """
-FastAPI entry point — IndonesiaRe RU Claims (OS Claims Hub) API
+FastAPI entry point - IndonesiaRe RU Claims (OS Claims Hub) API
 Run: uvicorn app.main:app --reload --port 8000
 """
+import json
 import logging
 import os
+from pathlib import Path
+from dotenv import load_dotenv
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -38,24 +41,38 @@ app = FastAPI(
 )
 
 
+_ENV_PATH = Path(__file__).resolve().parents[1] / ".env"
+if _ENV_PATH.exists():
+    load_dotenv(_ENV_PATH, override=True)
+
+
 def _load_cors_origins() -> list[str]:
-    raw = os.getenv("FRONTEND_ORIGINS") or os.getenv("CORS_ORIGINS") or ""
-    defaults = [
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-    ]
-    parsed: list[str] = []
+    """Read allowed CORS origins from .env (FRONTEND_ORIGINS / CORS_ORIGINS)."""
+    raw = (os.getenv("FRONTEND_ORIGINS") or os.getenv("CORS_ORIGINS") or "").strip()
+    if not raw:
+        return []
+
+    items: list[str]
+    if raw.startswith("[") and raw.endswith("]"):
+        try:
+            loaded = json.loads(raw)
+            items = [str(v) for v in loaded] if isinstance(loaded, list) else raw.split(",")
+        except json.JSONDecodeError:
+            items = raw.strip("[]").split(",")
+    else:
+        items = raw.strip("\"'").split(",")
+
     seen: set[str] = set()
-    for item in (raw.split(",") if raw.strip() else defaults):
-        cleaned = item.strip().rstrip("/")
+    parsed: list[str] = []
+    for item in items:
+        cleaned = item.strip().strip("\"'").rstrip("/")
         if cleaned and cleaned not in seen:
             seen.add(cleaned)
             parsed.append(cleaned)
     return parsed
 
 
+# Credentialed browser requests require exact, trusted origins configured in .env.
 origins = _load_cors_origins()
 
 
@@ -71,15 +88,17 @@ def shutdown_event():
 
 @app.middleware("http")
 async def protect_cookie_requests(request: Request, call_next):
-    """Reject cross-origin writes carrying browser session cookies (anti-CSRF)."""
+    """Reject cross-origin writes that would otherwise carry browser cookies."""
     if request.method in {"POST", "PUT", "PATCH", "DELETE"} and (
         ACCESS_COOKIE in request.cookies
         or REFRESH_COOKIE in request.cookies
         or "access_token" in request.cookies
     ):
-        origin = request.headers.get("origin")
-        own_origin = f"{request.url.scheme}://{request.headers.get('host', '')}"
-        if not origin or origin.rstrip("/") not in {*origins, own_origin}:
+        origin = (request.headers.get("origin") or "").strip().rstrip("/")
+        scheme = (request.headers.get("x-forwarded-proto") or request.url.scheme).split(",")[0].strip()
+        host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0].strip()
+        own_origin = f"{scheme}://{host}" if host else ""
+        if not origin or origin not in {*origins, own_origin}:
             return JSONResponse(
                 status_code=403, content={"detail": "Origin tidak diizinkan."}
             )
@@ -99,8 +118,9 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "Accept", "Origin", "X-Requested-With"],
+    expose_headers=["Content-Disposition", "Content-Length", "X-Export-Row-Count", "X-Export-Truncated"],
 )
 
 

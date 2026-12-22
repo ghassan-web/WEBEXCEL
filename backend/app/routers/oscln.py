@@ -616,18 +616,33 @@ def get_matching_sources(
             if not fsi_columns:
                 fsi_error = f"Tabel {FSI_DB_SCHEMA}.{FSI_OSCLN_TABLE} tidak ditemukan di fsi_db."
             else:
-                preparer = text_identifier_preparer(fsi_db)
-                quoted_fsi = (
-                    f"{preparer.quote_schema(FSI_DB_SCHEMA)}."
-                    f"{preparer.quote(FSI_OSCLN_TABLE)}"
-                )
-                fsi_total_rows = int(
-                    fsi_db.execute(text(f"SELECT COUNT(*) FROM {quoted_fsi}")).scalar() or 0
-                )
+                estimated_rows = fsi_db.execute(
+                    text(
+                        "SELECT COALESCE(c.reltuples::bigint, -1) "
+                        "FROM pg_class c "
+                        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                        "WHERE n.nspname = :schema AND c.relname = :table"
+                    ),
+                    {"schema": FSI_DB_SCHEMA, "table": FSI_OSCLN_TABLE},
+                ).scalar()
+                if estimated_rows is not None and int(estimated_rows) > 0:
+                    fsi_total_rows = int(estimated_rows)
+                else:
+                    preparer = text_identifier_preparer(fsi_db)
+                    quoted_fsi = (
+                        f"{preparer.quote_schema(FSI_DB_SCHEMA)}."
+                        f"{preparer.quote(FSI_OSCLN_TABLE)}"
+                    )
+                    fsi_total_rows = int(
+                        fsi_db.execute(text(f"SELECT COUNT(*) FROM {quoted_fsi}")).scalar() or 0
+                    )
                 fsi_connected = True
         except SQLAlchemyError as exc:
             logger.warning("Could not introspect fsi_db.%s.%s: %s", FSI_DB_SCHEMA, FSI_OSCLN_TABLE, exc)
-            fsi_error = f"Gagal terhubung ke fsi_db ({FSI_DB_SCHEMA}.{FSI_OSCLN_TABLE}): {exc}"
+            fsi_error = (
+                f"Gagal terhubung ke sumber {FSI_DB_SCHEMA}.{FSI_OSCLN_TABLE}. "
+                "Periksa koneksi database atau log server."
+            )
 
     result_tables = _list_hasil_rekonsiliasi_tables(db)
     return {
@@ -794,7 +809,10 @@ def _execute_custom_matching(
         logger.exception("Error querying fsi_db.%s.%s", FSI_DB_SCHEMA, FSI_OSCLN_TABLE)
         raise HTTPException(
             status_code=500,
-            detail=f"Gagal membaca data {FSI_DB_SCHEMA}.{FSI_OSCLN_TABLE}: {exc}",
+            detail=(
+                f"Gagal membaca data {FSI_DB_SCHEMA}.{FSI_OSCLN_TABLE}. "
+                "Periksa koneksi database atau log server."
+            ),
         ) from exc
 
     # ── 2. Baca data Cedant / Infopack dari RESULT_SCHEMA.<result_table> ──

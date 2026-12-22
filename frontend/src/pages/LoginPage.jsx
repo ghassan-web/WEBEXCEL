@@ -20,7 +20,8 @@ import indoreLogoWhite from "../assets/indore-white.png";
 import indoreBuilding from "../assets/Building.jpg";
 import { Button } from "../components/ui";
 import IndoreLoader from "../components/common/IndoreLoader";
-import { redirectToModule } from "../utils/moduleNavigation";
+import ModuleRedirect from "../components/common/ModuleRedirect";
+import { hasExternalPortal, redirectToModule } from "../utils/moduleNavigation";
 
 // Official Brand Icons for SSO Providers (UI parity with example-frontend)
 function GoogleIcon({ className = "w-4 h-4 sm:w-4.5 sm:h-4.5" }) {
@@ -109,6 +110,7 @@ export default function LoginPage() {
     const token = searchParams.get("token");
     if (!token) return;
 
+    setIsTokenAuthenticating(true);
     // Segera hapus token dari address bar & browser history
     window.history.replaceState(
       window.history.state,
@@ -209,8 +211,20 @@ export default function LoginPage() {
     }
   };
 
+  // Pastikan form login tidak pernah ter-render/flash saat auth masih memuat,
+  // sudah terautentikasi, atau saat modul terhubung ke Portal Utama (VITE_MODULE_URL).
+  const hasIncomingToken = Boolean(searchParams.get("token")) || isTokenAuthenticating;
+
+  if (authLoading || (isAuthenticated && !hasIncomingToken)) {
+    return <IndoreLoader fullScreen message="Memuat workspace..." />;
+  }
+
+  if (hasExternalPortal && !hasIncomingToken) {
+    return <ModuleRedirect />;
+  }
+
   // Fast Redirect / Portal Token Connecting View (matching example-frontend)
-  if (isTokenAuthenticating) {
+  if (hasIncomingToken) {
     if (!errorMsg) {
       return <IndoreLoader fullScreen message="Memuat workspace..." />;
     }
@@ -232,20 +246,26 @@ export default function LoginPage() {
           </div>
 
           <div className="pt-1 flex flex-col sm:flex-row gap-2">
-            <button
-              type="button"
-              onClick={() => {
-                setIsTokenAuthenticating(false);
-                setErrorMsg("");
-              }}
-              className="flex-1 px-4 py-2 text-xs font-semibold text-white bg-[var(--color-brand)] hover:bg-[var(--color-brand-hover)] rounded-lg transition-colors cursor-pointer"
-            >
-              Masuk Manual
-            </button>
+            {!hasExternalPortal && (
+              <button
+                type="button"
+                onClick={() => {
+                  setIsTokenAuthenticating(false);
+                  setErrorMsg("");
+                }}
+                className="flex-1 px-4 py-2 text-xs font-semibold text-white bg-[var(--color-brand)] hover:bg-[var(--color-brand-hover)] rounded-lg transition-colors cursor-pointer"
+              >
+                Masuk Manual
+              </button>
+            )}
             <button
               type="button"
               onClick={() => redirectToModule()}
-              className="px-4 py-2 text-xs font-semibold text-[var(--color-ink)] bg-[var(--color-surface-sunken)] hover:bg-[var(--color-line)] rounded-lg transition-colors cursor-pointer"
+              className={`${
+                hasExternalPortal
+                  ? "w-full text-white bg-[var(--color-brand)] hover:bg-[var(--color-brand-hover)]"
+                  : "text-[var(--color-ink)] bg-[var(--color-surface-sunken)] hover:bg-[var(--color-line)]"
+              } px-4 py-2 text-xs font-semibold rounded-lg transition-colors cursor-pointer`}
             >
               Kembali ke Portal
             </button>

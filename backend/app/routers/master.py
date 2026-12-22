@@ -25,6 +25,7 @@ from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, 
 from fastapi.responses import StreamingResponse
 from ..services.sql_identifiers import text_identifier_preparer
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from ..models import (
@@ -65,6 +66,58 @@ MASTER_SCHEMA = WEBOS_SCHEMA
 INFOPACK_TIPE_KEYWORDS = ("infopack", "info_pack", "info-pack")
 
 
+_REQUIRED_LEGACY_MASTER_COLUMNS: dict[str, set[str]] = {
+    CEDANT_TABLE: {
+        "id",
+        "cedant_code",
+        "doc_no",
+        "dol",
+        "outstanding",
+        "currency",
+        "month",
+        "year",
+        "file_name",
+        "sheet_name",
+        "upload_batch_id",
+    },
+    INFOPACK_TABLE: {
+        "id",
+        "cedant_code",
+        "class_code",
+        "title",
+        "value",
+        "row_index",
+        "month",
+        "year",
+        "file_name",
+        "sheet_name",
+        "dol",
+        "cob",
+        "gross",
+        "tsi",
+        "upload_batch_id",
+    },
+    "master_scanned_schemas": {
+        "id",
+        "job_id",
+        "session_id",
+        "cedant_code",
+        "cedant_name",
+        "tipe_data",
+        "bulan",
+        "tahun",
+        "file_name",
+        "sheet_name",
+        "scanned_headers",
+        "column_mapping",
+        "unmapped_headers",
+        "sample_row",
+        "total_columns",
+        "total_rows",
+    },
+}
+
+
 def _optional_table_exists(
     db: Session,
     table_name: str,
@@ -82,6 +135,73 @@ def _optional_table_exists(
             {"schema": schema, "table_name": table_name},
         ).scalar()
     )
+
+
+def _legacy_master_table_usable(
+    db: Session,
+    table_name: str,
+    schema: str = MASTER_SCHEMA,
+) -> bool:
+    """
+    Memastikan tabel legacy (master_os_cedant_web / master_os_infopack_web /
+    master_scanned_schemas) hanya dipakai jika eksis DAN memiliki seluruh kolom
+    yang dibutuhkan (termasuk upload_batch_id). Jika di fsi_db terdapat tabel
+    lama dengan skema berbeda, aplikasi otomatis memakai tabel webos_claim_*.
+    """
+    required = _REQUIRED_LEGACY_MASTER_COLUMNS.get(table_name)
+    if not required:
+        return _optional_table_exists(db, table_name, schema=schema)
+    cols = db.execute(
+        text(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = :schema AND table_name = :table_name"
+        ),
+        {"schema": schema, "table_name": table_name},
+    ).scalars().all()
+    if not cols:
+        return False
+    existing = {str(col).lower() for col in cols}
+    return required.issubset(existing)
+
+
+def _safe_user_error_message(exc: Exception, prefix: str) -> str:
+    """
+    Menyusun pesan error singkat yang aman untuk ditampilkan ke pengguna
+    tanpa membocorkan query SQL mentah atau data baris parameter.
+    """
+    raw = str(exc or "").strip()
+    orig = getattr(exc, "orig", None)
+    orig_name = type(orig).__name__ if orig is not None else type(exc).__name__
+
+    if isinstance(exc, SQLAlchemyError) or "[SQL:" in raw or "[parameters:" in raw:
+        if orig_name == "UndefinedColumn":
+            reason = "Struktur kolom tabel database tidak sesuai. Hubungi tim IT untuk memeriksa log server."
+        elif orig_name == "UndefinedTable":
+            reason = "Tabel target database belum tersedia. Hubungi tim IT untuk memeriksa skema database."
+        elif orig_name == "UniqueViolation":
+            reason = "Terdeteksi duplikasi data saat menyimpan ke database."
+        elif orig_name == "NotNullViolation":
+            reason = "Ada kolom wajib yang kosong saat menyimpan ke database."
+        elif orig_name == "ForeignKeyViolation":
+            reason = "Referensi data master (cedant/field) tidak ditemukan di database."
+        elif orig_name in {
+            "InvalidTextRepresentation",
+            "NumericValueOutOfRange",
+            "DatetimeFieldOverflow",
+            "DataError",
+        }:
+            reason = "Format nilai angka atau tanggal pada sheet tidak valid untuk disimpan ke database."
+        else:
+            reason = "Terjadi kesalahan saat menyimpan ke database. Periksa kembali data sheet atau hubungi tim IT."
+        return f"{prefix}: {reason}"
+
+    cleaned = re.split(r"\[SQL:|\[parameters:|\(Background on this error", raw, maxsplit=1)[0]
+    cleaned = " ".join(cleaned.split()).strip(" .:")
+    if not cleaned:
+        return f"{prefix}."
+    if len(cleaned) > 200:
+        cleaned = cleaned[:197].rstrip() + "..."
+    return f"{prefix}: {cleaned}"
 
 
 def _master_raw_row_lookup_key(
@@ -1427,7 +1547,7 @@ def add_mapping_version(
         db.rollback()
         raise HTTPException(
             status_code=500,
-            detail=f"Gagal menambahkan mapping: {exc}",
+            detail=_safe_user_error_message(exc, "Gagal menambahkan mapping"),
         ) from exc
 
 
@@ -4300,7 +4420,7 @@ def _save_master_upload(
         archive_headers(db, table_id, cedant_code, dataset_type, header_rows)
 
     is_infopack = target_table == INFOPACK_TABLE
-    has_master_table = _optional_table_exists(db, target_table)
+    has_master_table = _legacy_master_table_usable(db, target_table)
     if is_infopack or not has_master_table:
         period_rows_replaced = 0
         replace_period = (
@@ -4342,7 +4462,7 @@ def _save_master_upload(
     unmapped_headers = [header for header in scanned_headers if header not in mapped_excel_cols]
     effective_job_id = job.id if job is not None else batch_id
 
-    if not is_infopack and _optional_table_exists(db, "master_scanned_schemas"):
+    if not is_infopack and _legacy_master_table_usable(db, "master_scanned_schemas"):
         # Simpan metadata struktur Excel per file/sheet, bukan seluruh isi baris.
         db.add(
             ScannedSchema(
@@ -4962,7 +5082,7 @@ async def prepare_master_upload(
     has_upload_jobs = _optional_table_exists(db, "osc_upload_jobs", schema="public")
     has_scanned_schemas = (
         dataset_type != "INFOPACK"
-        and _optional_table_exists(db, "master_scanned_schemas")
+        and _legacy_master_table_usable(db, "master_scanned_schemas")
     )
     job = None
     if has_upload_jobs:
@@ -5359,7 +5479,7 @@ async def prepare_master_upload(
             db.commit()
         raise HTTPException(
             status_code=500,
-            detail=f"Gagal menyiapkan batch upload: {exc}",
+            detail=_safe_user_error_message(exc, "Gagal menyiapkan batch upload"),
         ) from exc
 
 
@@ -5627,7 +5747,7 @@ def confirm_upload_table_mapping(
                     continue
                 normalized_rows.append((data, normalized, int(metadata["excel_row"])))
 
-        has_master_table = _optional_table_exists(db, table)
+        has_master_table = _legacy_master_table_usable(db, table)
         upload_job = _upload_job_for_context(db, context)
         period_rows_replaced, replace_period = 0, False
         if normalized_rows:
@@ -5796,6 +5916,7 @@ def confirm_upload_table_mapping(
     except Exception as exc:
         logger.exception("Failed confirming upload mapping table_id=%s", table_id)
         db.rollback()
+        safe_error = _safe_user_error_message(exc, "Gagal mengonfirmasi mapping upload")
         try:
             context_for_error = _upload_table_context(db, table_id, session_id)
             db.execute(
@@ -5803,14 +5924,14 @@ def confirm_upload_table_mapping(
                     f"UPDATE {webos_table('upload_table')} SET status = 'needs_review', "
                     "error_message = :error WHERE table_id = :table_id"
                 ),
-                {"error": str(exc), "table_id": table_id},
+                {"error": safe_error, "table_id": table_id},
             )
             db.execute(
                 text(
                     f"UPDATE {webos_table('upload_batch')} SET status = 'needs_review', "
                     "error_message = :error WHERE batch_id = :batch_id"
                 ),
-                {"error": str(exc), "batch_id": context_for_error["batch_id"]},
+                {"error": safe_error, "batch_id": context_for_error["batch_id"]},
             )
             db.commit()
         except Exception:
@@ -5818,7 +5939,7 @@ def confirm_upload_table_mapping(
             logger.exception("Could not record upload mapping processing error")
         raise HTTPException(
             status_code=500,
-            detail=f"Gagal mengonfirmasi mapping upload: {exc}",
+            detail=safe_error,
         ) from exc
 
 
@@ -5888,7 +6009,7 @@ def skip_upload_table(
         db.rollback()
         raise HTTPException(
             status_code=500,
-            detail=f"Gagal menandai sheet tidak dipakai: {exc}",
+            detail=_safe_user_error_message(exc, "Gagal menandai sheet tidak dipakai"),
         ) from exc
 
 
@@ -6200,7 +6321,7 @@ async def upload_to_master(
             db.commit()
         raise HTTPException(
             status_code=500,
-            detail=f"Gagal menyimpan upload ke database: {exc}",
+            detail=_safe_user_error_message(exc, "Gagal menyimpan upload ke database"),
         ) from exc
 
 
@@ -6216,7 +6337,7 @@ def get_scanned_headers(
     session_id: str           = Depends(get_session_id),
 ):
     """Mengambil ringkasan hasil scan header dan skema upload sebelumnya."""
-    if not _optional_table_exists(db, "master_scanned_schemas"):
+    if not _legacy_master_table_usable(db, "master_scanned_schemas"):
         where = ["hl.original_header IS NOT NULL", "BTRIM(hl.original_header) <> ''"]
         params: dict = {}
         if tipe_data:
@@ -6876,7 +6997,7 @@ def get_master_data(
     """Mengambil data Master dengan filter dan pagination serta melengkapi baris dengan data Excel asli."""
     table = _target_table(tipe_data or "")
     is_infopack = table == INFOPACK_TABLE
-    if source_results or not _optional_table_exists(db, table):
+    if source_results or not _legacy_master_table_usable(db, table):
         return _read_master_data_from_result_tables(
             db,
             is_infopack=is_infopack,
@@ -7402,7 +7523,7 @@ def delete_activity_log_file(
     table = _target_table(job.tipe_data or "")
     detected = _detect_file_name(job.file_name or "")
     deleted = 0
-    if detected and _optional_table_exists(db, table, schema=MASTER_SCHEMA):
+    if detected and _legacy_master_table_usable(db, table, schema=MASTER_SCHEMA):
         deleted = db.execute(
             text(
                 f"DELETE FROM {_qualified_master_table(table)} "
@@ -7411,7 +7532,7 @@ def delete_activity_log_file(
             {"fn": detected, "m": job.bulan, "y": job.tahun},
         ).rowcount or 0
 
-    if _optional_table_exists(db, "master_scanned_schemas"):
+    if _legacy_master_table_usable(db, "master_scanned_schemas"):
         db.query(ScannedSchema).filter(ScannedSchema.job_id == job_id).delete(synchronize_session=False)
 
     batch_rows = db.execute(
@@ -7509,7 +7630,7 @@ def export_master_excel(
     is_infopack = table == INFOPACK_TABLE
     cols = _columns_for(table)
 
-    if source_results or not _optional_table_exists(db, table):
+    if source_results or not _legacy_master_table_usable(db, table):
         fallback_data = _read_master_data_from_result_tables(
             db,
             is_infopack=is_infopack,

@@ -13,9 +13,9 @@ from sqlalchemy.orm import sessionmaker
 
 _ENV_PATH = Path(__file__).resolve().parents[2] / ".env"
 if _ENV_PATH.exists():
-    load_dotenv(_ENV_PATH, override=True)
+    load_dotenv(_ENV_PATH, override=False)
 else:
-    load_dotenv()
+    load_dotenv(override=False)
 
 
 def get_database_url() -> str:

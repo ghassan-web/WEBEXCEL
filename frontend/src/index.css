@@ -2,7 +2,7 @@
 @tailwind components;
 @tailwind utilities;
 
-/* ── Explicit :root Light Mode Design Tokens (from indonesiare-frontend) ── */
+/* ── Explicit :root Light Mode Design Tokens (Sizing/Typography synced with example/, OS Claims Deep Navy & Marine Teal character) ── */
 :root {
   --font-sans:             "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
   --font-mono:             "Inter", "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
@@ -26,14 +26,15 @@
   --color-ink-solid-hover: #1F2937;
   --color-on-ink-solid:    #FFFFFF;
 
-  --color-brand:           #0664D0;
-  --color-brand-hover:     #0556B5;
-  --color-brand-active:    #044899;
-  --color-brand-soft:      #EFF6FF;
-  --color-brand-line:      #BFDBFE;
+  /* OS Claims Signature Brand Accent: Deep Marine Teal-Blue (distinct from Treaty RU royal blue) */
+  --color-brand:           #0E5A7A;
+  --color-brand-hover:     #0B4A66;
+  --color-brand-active:    #083B52;
+  --color-brand-soft:      #EEF6FA;
+  --color-brand-line:      #B8DAE8;
   --color-on-brand:        #FFFFFF;
 
-  --color-mark-navy:       #194E82;
+  --color-mark-navy:       #17365D;
   --color-mark-red:        #ED1B34;
   --color-mark-green:      #46A748;
 
@@ -45,16 +46,16 @@
   --color-warning-soft:    #FEF3C7;
   --color-danger:          #DC2626;
   --color-danger-soft:     #FEF2F2;
-  --color-info:            #0664D0;
+  --color-info:            #0E5A7A;
 
-  --color-premi:           #0556B5;
-  --color-premi-soft:      #EBF3FC;
-  --color-premi-line:      #B9D7F8;
+  --color-premi:           #0E5A7A;
+  --color-premi-soft:      #EEF6FA;
+  --color-premi-line:      #B8DAE8;
   --color-claim:           #17365D;
   --color-claim-soft:      #E8EEF5;
   --color-claim-line:      #A8BFD8;
 
-  --text-caption:          0.75rem;     /* 12px */
+  --text-caption:          0.75rem;     /* 12px at 16px, scaled cleanly with 14.5px root */
   --text-body-sm:          0.8125rem;   /* 13px */
   --text-body:             0.875rem;    /* 14px */
   --text-body-lg:          0.9375rem;   /* 15px */
@@ -63,14 +64,16 @@
   --text-metric:           1.75rem;     /* 28px */
   --text-display:          2.25rem;     /* 36px */
 
-  --radius-control:        0.625rem;    /* 10px */
-  --radius-surface:        0.9375rem;   /* 15px */
-  --radius-card:           0.9375rem;   /* 15px */
+  /* Border Radius Scale matched to example/src/styles/theme.css */
+  --radius-control:        0.5rem;      /* 8px */
+  --radius-surface:        0.75rem;     /* 12px */
+  --radius-card:           0.75rem;     /* 12px */
 
-  --shadow-raised:         0 1px 2px rgba(15, 23, 42, 0.035), 0 4px 12px -2px rgba(15, 23, 42, 0.025);
-  --shadow-card:           var(--shadow-raised);
-  --shadow-card-hover:     0 2px 6px rgba(15, 23, 42, 0.045), 0 10px 24px -4px rgba(15, 23, 42, 0.055);
-  --shadow-overlay:        0 14px 36px -4px rgba(15, 23, 42, 0.13), 0 4px 12px -2px rgba(15, 23, 42, 0.06);
+  /* Flat Enterprise Elevation matched to example/src/styles/theme.css */
+  --shadow-raised:         none;
+  --shadow-card:           none;
+  --shadow-card-hover:     none;
+  --shadow-overlay:        0 12px 32px -4px rgba(15, 23, 42, 0.14), 0 4px 10px -2px rgba(15, 23, 42, 0.06);
   --ease-saas:             cubic-bezier(0.16, 1, 0.3, 1);
 }
 
@@ -94,11 +97,11 @@
   --color-ink-solid-hover: #E2E8F0;
   --color-on-ink-solid:    #0F172A;
 
-  --color-brand:           #3B82F6;
-  --color-brand-hover:     #60A5FA;
-  --color-brand-active:    #2563EB;
-  --color-brand-soft:      rgba(59, 130, 246, 0.15);
-  --color-brand-line:      rgba(59, 130, 246, 0.32);
+  --color-brand:           #22A6C7;
+  --color-brand-hover:     #38BDF8;
+  --color-brand-active:    #0E86A8;
+  --color-brand-soft:      rgba(34, 166, 199, 0.16);
+  --color-brand-line:      rgba(34, 166, 199, 0.34);
   --color-on-brand:        #FFFFFF;
 
   --color-valid:           #10B981;
@@ -111,22 +114,23 @@
   --color-danger-soft:     rgba(244, 63, 94, 0.15);
   --color-info:            #38BDF8;
 
-  --color-premi:           #60A5FA;
-  --color-premi-soft:      rgba(37, 99, 235, 0.2);
-  --color-premi-line:      rgba(96, 165, 250, 0.35);
+  --color-premi:           #38BDF8;
+  --color-premi-soft:      rgba(14, 90, 122, 0.28);
+  --color-premi-line:      rgba(56, 189, 248, 0.35);
   --color-claim:           #93C5FD;
   --color-claim-soft:      rgba(30, 58, 95, 0.4);
   --color-claim-line:      rgba(147, 197, 253, 0.3);
 
-  --shadow-raised:         0 1px 3px rgba(0, 0, 0, 0.42), 0 4px 12px rgba(0, 0, 0, 0.28);
-  --shadow-card:           var(--shadow-raised);
-  --shadow-card-hover:     0 4px 16px rgba(0, 0, 0, 0.52);
+  --shadow-raised:         none;
+  --shadow-card:           none;
+  --shadow-card-hover:     none;
   --shadow-overlay:        0 16px 40px rgba(0, 0, 0, 0.72);
 }
 
-/* ── Base application viewport & scroll ownership ── */
+/* ── Base application viewport & scroll ownership (root 14.5px matched to example/) ── */
 @layer base {
   html {
+    font-size: 14.5px;
     -webkit-text-size-adjust: 100%;
   }
 
@@ -146,6 +150,20 @@
     color: var(--color-ink-body);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+  }
+
+  input, select, textarea {
+    color-scheme: light;
+  }
+
+  input:-webkit-autofill,
+  input:-webkit-autofill:hover,
+  input:-webkit-autofill:focus,
+  input:-webkit-autofill:active {
+    -webkit-box-shadow: 0 0 0 1000px var(--color-surface) inset !important;
+    -webkit-text-fill-color: var(--color-ink) !important;
+    caret-color: var(--color-ink) !important;
+    transition: background-color 5000s ease-in-out 0s;
   }
 }
 

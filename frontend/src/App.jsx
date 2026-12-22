@@ -11,7 +11,9 @@ import {
 import { MainLayout } from "./components/layout";
 import { AuthProvider, useAuth } from "./context/AuthContext";
 import ProtectedRoute, { AdminRoute } from "./components/common/ProtectedRoute";
+import ModuleRedirect     from "./components/common/ModuleRedirect";
 import IndoreLoader       from "./components/common/IndoreLoader";
+import { hasExternalPortal } from "./utils/moduleNavigation";
 import LoginPage          from "./pages/LoginPage";
 import OverviewPage       from "./pages/OverviewPage";
 import ComparePage        from "./pages/ComparePage";
@@ -62,7 +64,15 @@ function RootRoute() {
     return <Navigate to={`/login?${searchParams.toString()}`} replace />;
   }
 
-  return <Navigate to={isAuthenticated ? "/overview" : "/login"} replace />;
+  if (isAuthenticated) {
+    return <Navigate to="/overview" replace />;
+  }
+
+  if (hasExternalPortal) {
+    return <ModuleRedirect />;
+  }
+
+  return <Navigate to="/login" replace />;
 }
 
 function AuthenticatedShell() {

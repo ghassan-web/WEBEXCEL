@@ -15,7 +15,7 @@ import {
 } from "@heroicons/react/24/outline";
 
 const footerButtonBaseClass =
-  "w-full flex items-center justify-center gap-2 px-3 py-2 rounded-[var(--radius-control)] border transition-all duration-150 cursor-pointer text-[14px] leading-[20px] font-medium";
+  "w-full flex items-center justify-center gap-2 px-3 py-2 rounded-[var(--radius-control)] border transition-all duration-150 cursor-pointer text-[length:var(--text-caption)] font-medium";
 const moduleButtonClass = `${footerButtonBaseClass} text-white/95 bg-white/[0.08] border-white/15 hover:text-white hover:border-white/30 hover:bg-white/[0.14]`;
 
 export const NAVIGATION_GROUPS = [
@@ -336,10 +336,10 @@ export default function Sidebar({
         ) : (
           <button
             type="button"
-            onClick={() => onNavigate("overview")}
+            disabled
             aria-label="Back to Portal"
-            title="Back to Portal"
-            className={`${moduleButtonClass} ${
+            title="Portal return URL is not configured"
+            className={`${moduleButtonClass} opacity-50 cursor-not-allowed ${
               effectiveCollapsed ? "px-0 justify-center" : ""
             }`}
           >

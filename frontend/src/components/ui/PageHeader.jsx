@@ -25,7 +25,7 @@ export default function PageHeader({
           {status}
         </div>
         {description && (
-          <p className="text-sm text-[var(--color-ink)] max-w-2xl leading-relaxed">
+          <p className="text-[length:var(--text-body-sm)] text-[var(--color-ink-muted)] max-w-2xl leading-relaxed">
             {description}
           </p>
         )}

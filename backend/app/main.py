@@ -5,7 +5,9 @@ Run: uvicorn app.main:app --reload --port 8000
 import json
 import logging
 import os
+import re
 from pathlib import Path
+from urllib.parse import urlsplit
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -43,37 +45,96 @@ app = FastAPI(
 
 _ENV_PATH = Path(__file__).resolve().parents[1] / ".env"
 if _ENV_PATH.exists():
-    load_dotenv(_ENV_PATH, override=True)
+    load_dotenv(_ENV_PATH, override=False)
+else:
+    load_dotenv(override=False)
 
 
-def _load_cors_origins() -> list[str]:
-    """Read allowed CORS origins from .env (FRONTEND_ORIGINS / CORS_ORIGINS)."""
-    raw = (os.getenv("FRONTEND_ORIGINS") or os.getenv("CORS_ORIGINS") or "").strip()
+def _normalize_origin(value: str) -> str:
+    """Normalize origin string to exact browser Origin format (scheme://host[:port])."""
+    cleaned = value.strip().strip("\"'").strip()
+    if not cleaned:
+        return ""
+    if cleaned == "*":
+        return "*"
+    parsed = urlsplit(cleaned)
+    if parsed.scheme and parsed.netloc:
+        return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+    return cleaned.rstrip("/")
+
+
+def _load_cors_origins() -> tuple[list[str], str | None]:
+    """
+    Read allowed CORS origins from environment / .env.
+    Supports http:// and https:// origins, comma/semicolon/newline lists,
+    quoted values, JSON arrays, wildcard (*), and optional CORS_ORIGIN_REGEX.
+    """
+    raw = ""
+    for env_key in (
+        "FRONTEND_ORIGINS",
+        "CORS_ORIGINS",
+        "ALLOWED_ORIGINS",
+        "FRONTEND_ORIGIN",
+        "CORS_ORIGIN",
+        "FRONTEND_URL",
+    ):
+        val = (os.getenv(env_key) or "").strip()
+        if val:
+            raw = val
+            break
+
+    origin_regex = (
+        os.getenv("CORS_ORIGIN_REGEX") or os.getenv("FRONTEND_ORIGIN_REGEX") or ""
+    ).strip().strip("\"'") or None
+
     if not raw:
-        return []
+        return [], origin_regex
 
     items: list[str]
-    if raw.startswith("[") and raw.endswith("]"):
+    stripped_raw = raw.strip()
+    if stripped_raw.startswith("[") and stripped_raw.endswith("]"):
         try:
-            loaded = json.loads(raw)
-            items = [str(v) for v in loaded] if isinstance(loaded, list) else raw.split(",")
+            loaded = json.loads(stripped_raw)
+            items = [str(v) for v in loaded] if isinstance(loaded, list) else re.split(r"[,;\n]+", stripped_raw.strip("[]"))
         except json.JSONDecodeError:
-            items = raw.strip("[]").split(",")
+            items = re.split(r"[,;\n]+", stripped_raw.strip("[]"))
     else:
-        items = raw.strip("\"'").split(",")
+        items = re.split(r"[,;\n]+", stripped_raw.strip("\"'"))
 
     seen: set[str] = set()
-    parsed: list[str] = []
+    parsed_origins: list[str] = []
+    allow_all = False
     for item in items:
-        cleaned = item.strip().strip("\"'").rstrip("/")
-        if cleaned and cleaned not in seen:
-            seen.add(cleaned)
-            parsed.append(cleaned)
-    return parsed
+        normalized = _normalize_origin(item)
+        if not normalized:
+            continue
+        if normalized == "*":
+            allow_all = True
+            continue
+        if normalized not in seen:
+            seen.add(normalized)
+            parsed_origins.append(normalized)
+
+    if allow_all and not origin_regex:
+        origin_regex = r"^https?://.+$"
+
+    return parsed_origins, origin_regex
 
 
-# Credentialed browser requests require exact, trusted origins configured in .env.
-origins = _load_cors_origins()
+# Credentialed browser requests require exact, trusted origins configured in env/.env.
+origins, origin_regex = _load_cors_origins()
+_compiled_origin_regex = re.compile(origin_regex) if origin_regex else None
+
+
+def _is_origin_allowed(origin: str, own_origin: str) -> bool:
+    if not origin:
+        return False
+    normalized = _normalize_origin(origin)
+    if normalized in origins or (own_origin and normalized == _normalize_origin(own_origin)):
+        return True
+    if _compiled_origin_regex is not None and _compiled_origin_regex.fullmatch(normalized):
+        return True
+    return False
 
 
 @app.on_event("shutdown")
@@ -94,11 +155,11 @@ async def protect_cookie_requests(request: Request, call_next):
         or REFRESH_COOKIE in request.cookies
         or "access_token" in request.cookies
     ):
-        origin = (request.headers.get("origin") or "").strip().rstrip("/")
+        origin = (request.headers.get("origin") or "").strip()
         scheme = (request.headers.get("x-forwarded-proto") or request.url.scheme).split(",")[0].strip()
         host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0].strip()
         own_origin = f"{scheme}://{host}" if host else ""
-        if not origin or origin not in {*origins, own_origin}:
+        if not _is_origin_allowed(origin, own_origin):
             return JSONResponse(
                 status_code=403, content={"detail": "Origin tidak diizinkan."}
             )
@@ -117,9 +178,10 @@ async def add_security_headers(request: Request, call_next):
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
+    allow_origin_regex=origin_regex,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "Accept", "Origin", "X-Requested-With"],
+    allow_headers=["*"],
     expose_headers=["Content-Disposition", "Content-Length", "X-Export-Row-Count", "X-Export-Truncated"],
 )
 

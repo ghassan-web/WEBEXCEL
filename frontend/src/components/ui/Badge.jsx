@@ -32,7 +32,7 @@ export default function Badge({
 
   return (
     <span
-      className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] leading-5 font-medium tabular-nums select-none transition-colors ${
+      className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] leading-5 font-medium tabular-nums whitespace-nowrap shrink-0 select-none cursor-default transition-colors ${
         tones[tone] || tones.neutral
       } ${className}`}
       {...rest}

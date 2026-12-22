@@ -31,6 +31,15 @@ import {
   EyeSlashIcon,
 } from "@heroicons/react/24/outline";
 
+function formatUploadErrorSummary(rawMessage) {
+  const cleaned = String(rawMessage || "")
+    .split(/\[SQL:|\[parameters:|\(Background on this error/i)[0]
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "Gagal memproses sheet. Silakan tinjau mapping atau coba ulang.";
+  return cleaned.length > 200 ? `${cleaned.slice(0, 197).trimEnd()}...` : cleaned;
+}
+
 const MONTHS = [
   { value: "01", label: "01 - Januari",   short: "Jan" },
   { value: "02", label: "02 - Februari",  short: "Feb" },
@@ -952,9 +961,13 @@ export default function ComparePage({ onNavigate }) {
           messageParts.length,
           "Sheet berhasil diarsipkan; tidak ada baris data untuk diproses"
         );
-      } else {
+      } else if (processedSheetCount > 0) {
         messageParts.push(
           `Upload berhasil. ${rowsAppended} baris ditambahkan, ${rowsUpdated} diganti pada periode yang sama, dan ${rowsSkipped} dilewati`
+        );
+      } else if (pendingSheets.length > 0 || autoErrors.length > 0) {
+        messageParts.push(
+          "Belum ada sheet yang tersimpan. Silakan tinjau detail status masing-masing sheet di bawah"
         );
       }
       if (replacementResults.length) {
@@ -978,7 +991,9 @@ export default function ComparePage({ onNavigate }) {
         messageParts.push(`${pendingSheets.length} sheet perlu ditinjau`);
       }
       if (autoErrors.length) {
-        messageParts.push(`Gagal otomatis: ${autoErrors.join("; ")}`);
+        messageParts.push(
+          `${autoErrors.length} sheet gagal diproses otomatis; lihat detail pada daftar sheet di bawah`
+        );
       }
       const res = {
         ...updatedPrepared,
@@ -2013,10 +2028,16 @@ export default function ComparePage({ onNavigate }) {
       {currentStep === "SUCCESS" && uploadResult && (
         <div className="bg-[var(--color-surface)] p-6 md:p-8 rounded-[var(--radius-surface)] border border-[var(--color-line)] shadow-[var(--shadow-card)] space-y-6 max-w-3xl mx-auto">
           <div className="flex items-start gap-4 pb-5 border-b border-[var(--color-line)]">
-            <div className="w-12 h-12 rounded-full bg-[var(--color-valid-soft)] text-[var(--color-valid)] border border-[var(--color-valid)]/25 flex items-center justify-center shrink-0">
-              <CheckCircleIcon className="w-7 h-7" />
-            </div>
-            <div className="space-y-1">
+            {uploadResult.pending_sheets?.length > 0 && (uploadResult.rows_appended ?? 0) === 0 ? (
+              <div className="w-12 h-12 rounded-full bg-[var(--color-warning-soft)] text-[var(--color-warning)] border border-[var(--color-warning)]/25 flex items-center justify-center shrink-0">
+                <ExclamationCircleIcon className="w-7 h-7" />
+              </div>
+            ) : (
+              <div className="w-12 h-12 rounded-full bg-[var(--color-valid-soft)] text-[var(--color-valid)] border border-[var(--color-valid)]/25 flex items-center justify-center shrink-0">
+                <CheckCircleIcon className="w-7 h-7" />
+              </div>
+            )}
+            <div className="min-w-0 space-y-1">
               <div className="flex items-center gap-2 flex-wrap">
                 <h2 className="text-[var(--text-title)] font-bold text-[var(--color-ink)] tracking-tight">
                   Hasil Pemrosesan Upload
@@ -2028,7 +2049,7 @@ export default function ComparePage({ onNavigate }) {
                   Batch #{uploadResult.batch_id}
                 </Badge>
               </div>
-              <p className="text-xs text-[var(--color-ink-muted)]">
+              <p className="text-xs text-[var(--color-ink-muted)] break-words">
                 {uploadResult.message}
               </p>
             </div>
@@ -2054,7 +2075,8 @@ export default function ComparePage({ onNavigate }) {
                     tone: "neutral",
                   };
                   const reviewMessage = sheet.error_message
-                    || (sheet.missing_fields?.length
+                    ? formatUploadErrorSummary(sheet.error_message)
+                    : (sheet.missing_fields?.length
                       ? `Belum dipetakan: ${sheet.missing_fields.join(", ")}`
                       : "Mapping perlu ditinjau.");
 
@@ -2073,7 +2095,7 @@ export default function ComparePage({ onNavigate }) {
                           </Badge>
                         </div>
                         {sheet.status === "needs_review" && (
-                          <p className="text-xs text-[var(--color-warning)]">
+                          <p className="text-xs text-[var(--color-warning)] break-words">
                             {reviewMessage}
                           </p>
                         )}

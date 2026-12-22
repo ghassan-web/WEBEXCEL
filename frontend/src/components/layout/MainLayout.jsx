@@ -223,9 +223,9 @@ export default function MainLayout({
                 aria-label="User account menu"
                 aria-expanded={userMenuOpen}
                 onClick={() => setUserMenuOpen((prev) => !prev)}
-                className="h-9 flex items-center gap-2.5 pl-1.5 pr-2.5 rounded-[var(--radius-control)] border border-[var(--color-line)] bg-[var(--color-surface)] hover:bg-[var(--color-surface-sunken)] transition-colors cursor-pointer"
+                className="h-9 flex items-center gap-2.5 pl-1 pr-2 rounded-[var(--radius-control)] hover:bg-[var(--color-surface-sunken)] transition-colors cursor-pointer"
               >
-                <div className="w-7 h-7 rounded-full bg-[#17365D]/10 text-[#17365D] border border-[#17365D]/20 flex items-center justify-center font-bold text-xs shrink-0">
+                <div className="w-7 h-7 rounded-full bg-[var(--color-brand-soft)] text-[var(--color-brand)] flex items-center justify-center font-bold text-xs shrink-0">
                   {initials}
                 </div>
                 <div className="text-left hidden sm:block max-w-[140px]">
